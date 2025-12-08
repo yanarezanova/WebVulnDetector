@@ -11,6 +11,11 @@ import uuid
 from datetime import datetime
 from typing import Optional
 from pathlib import Path
+from security_sast import run_bandit_on_path, save_bandit_results
+from database import SessionLocal
+from models import Scan, Vulnerability
+
+
 
 # Инициализация
 app = FastAPI(
@@ -76,6 +81,19 @@ async def start_scan(
         with open(upload_path, "wb") as f:
             content = await code_file.read()
             f.write(content)
+        # Сохраняем скан в БД
+        db = SessionLocal()
+        try:
+            db_scan = Scan(
+                id=scan_id,
+                project_name=project_name,
+                status="pending",
+                file_path=upload_path,
+            )
+            db.add(db_scan)
+            db.commit()
+        finally:
+            db.close()
 
         # Создаём запись о сканировании
         scans_db[scan_id] = {
@@ -91,6 +109,11 @@ async def start_scan(
         }
 
         print(f"✓ Scan {scan_id} created for project: {project_name}")
+        # ВРЕМЕННО: запускаем SAST-сканирование Bandit по текущему проекту
+        project_path = Path(".")  # позже заменим на распаковку архива
+        issues = run_bandit_on_path(project_path)
+        total = save_bandit_results(scan_id, issues)
+        wazuh_logger.log_scan_completed(scan_id, total_vulns=total)
 
         return {
             "scan_id": scan_id,
@@ -107,28 +130,81 @@ async def start_scan(
 
 @app.get("/api/scans/{scan_id}/status")
 async def get_scan_status(scan_id: str):
-    """Получить статус сканирования"""
+    """Получить статус сканирования из БД"""
+    db = SessionLocal()
+    try:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        return {
+            "id": scan.id,
+            "project_name": scan.project_name,
+            "status": scan.status,
+            "uploaded_at": scan.uploaded_at,
+            "started_at": scan.started_at,
+            "finished_at": scan.finished_at,
+            "file_path": scan.file_path,
+        }
+    finally:
+        db.close()
 
-    if scan_id not in scans_db:
-        raise HTTPException(status_code=404, detail="Scan not found")
-
-    return scans_db[scan_id]
 
 
 @app.get("/api/scans/{scan_id}/vulnerabilities")
 async def get_vulnerabilities(scan_id: str):
-    """Получить найденные уязвимости"""
+    """Получить найденные уязвимости из БД"""
+    db = SessionLocal()
+    try:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
 
-    if scan_id not in scans_db:
-        raise HTTPException(status_code=404, detail="Scan not found")
+        vulns = (
+            db.query(Vulnerability)
+            .filter(Vulnerability.scan_id == scan_id)
+            .order_by(Vulnerability.created_at.asc())
+            .all()
+        )
 
-    return scans_db[scan_id].get("vulnerabilities", [])
+        return [
+            {
+                "id": v.id,
+                "scan_id": v.scan_id,
+                "vuln_type": v.vuln_type,
+                "severity": v.severity,
+                "description": v.description,
+                "affected_file": v.affected_file,
+                "line_number": v.line_number,
+                "source": v.source,
+                "confidence_score": v.confidence_score,
+                "created_at": v.created_at,
+            }
+            for v in vulns
+        ]
+    finally:
+        db.close()
 
 
 @app.get("/api/scans/")
 async def list_scans():
-    """Список всех сканов"""
-    return list(scans_db.values())
+    """Список всех сканов из БД"""
+    db = SessionLocal()
+    try:
+        scans = db.query(Scan).order_by(Scan.uploaded_at.desc()).all()
+        return [
+            {
+                "id": s.id,
+                "project_name": s.project_name,
+                "status": s.status,
+                "uploaded_at": s.uploaded_at,
+                "started_at": s.started_at,
+                "finished_at": s.finished_at,
+            }
+            for s in scans
+        ]
+    finally:
+        db.close()
+
 
 
 # ═══════════════════════════════════════════════════════════════════
