@@ -14,8 +14,12 @@ from pathlib import Path
 from security_sast import run_bandit_on_path, save_bandit_results
 from database import SessionLocal
 from models import Scan, Vulnerability
+import httpx
+from pydantic import BaseModel
 
 
+class DastScanRequest(BaseModel):
+    target_url: str
 
 # Инициализация
 app = FastAPI(
@@ -243,3 +247,69 @@ if __name__ == "__main__":
         port=8000,
         reload=True
     )
+
+
+ZAP_API_BASE = "http://zap:8080"
+
+
+
+@app.post("/api/dast/scan")
+async def start_dast_scan(target_url: str):
+    """
+    Запускает ZAP spider + active scan по указанному URL.
+    target_url передаётся как query-параметр (?target_url=...).
+    """
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            # 1) запускаем spider
+            spider_resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/spider/action/scan/",
+                params={"url": target_url, "recurse": "true"},
+            )
+            spider_resp.raise_for_status()
+            spider_id = spider_resp.json().get("scan")
+
+            # 2) ждём окончания spider
+            while True:
+                status_resp = await client.get(
+                    f"{ZAP_API_BASE}/JSON/spider/view/status/",
+                    params={"scanId": spider_id},
+                )
+                status_resp.raise_for_status()
+                if status_resp.json().get("status") == "100":
+                    break
+
+            # 3) запускаем active scan
+            ascan_resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/ascan/action/scan/",
+                params={"url": target_url, "recurse": "true"},
+            )
+            ascan_resp.raise_for_status()
+            ascan_id = ascan_resp.json().get("scan")
+
+            return {
+                "target_url": target_url,
+                "spider_id": spider_id,
+                "ascan_id": ascan_id,
+                "message": "DAST scan started via ZAP",
+            }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/dast/alerts")
+async def get_dast_alerts(target_url: str):
+    """
+    Возвращает текущие алерты ZAP по указанному URL.
+    target_url передаётся как query-параметр (?target_url=...).
+    """
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/alert/view/alerts/",
+                params={"baseurl": target_url},
+            )
+            resp.raise_for_status()
+            return resp.json().get("alerts", [])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
