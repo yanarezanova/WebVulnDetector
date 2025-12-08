@@ -3,7 +3,7 @@ WebVulnDetector - Main FastAPI Application
 День 1: Backend Infrastructure
 """
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 import os
@@ -49,6 +49,7 @@ async def health_check():
         "version": "0.1.0"
     }
 
+from wazuh_logger import wazuh_logger
 
 # ═══════════════════════════════════════════════════════════════════
 # SCANS API
@@ -56,7 +57,7 @@ async def health_check():
 
 @app.post("/api/scans/start")
 async def start_scan(
-        project_name: str,
+        project_name: str = Form(...),
         code_file: UploadFile = File(...),
         analyze_sast: bool = True,
         analyze_dast: bool = False,
@@ -68,6 +69,7 @@ async def start_scan(
     try:
         # Генерируем ID
         scan_id = str(uuid.uuid4())
+        wazuh_logger.log_scan_started(scan_id, project_name)
 
         # Сохраняем файл
         upload_path = f"uploads/{scan_id}_{code_file.filename}"
@@ -96,7 +98,10 @@ async def start_scan(
             "message": "Analysis started successfully"
         }
 
+
     except Exception as e:
+
+        wazuh_logger.log_scan_error("unknown", str(e))
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -136,6 +141,12 @@ async def startup_event():
     print(f"📍 Docs: http://localhost:8000/docs")
     print(f"📍 ReDoc: http://localhost:8000/redoc")
     print()
+    wazuh_logger.log_system_event(
+        event_type="application_started",
+        message="WebVulnDetector backend started",
+        severity="info",
+    )
+
 
 
 @app.on_event("shutdown")
