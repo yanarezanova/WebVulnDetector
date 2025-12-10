@@ -56,7 +56,7 @@ class Vulnerability(Base):
     source = Column(String(50))                       # SAST, DAST, ML
     confidence_score = Column(Float, default=1.0)
     remediation = Column(Text)
-
+    risk_score = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relations

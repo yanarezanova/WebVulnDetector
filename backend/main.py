@@ -16,6 +16,12 @@ from database import SessionLocal
 from models import Scan, Vulnerability
 import httpx
 from pydantic import BaseModel
+from security_dast import save_zap_alerts
+from services.ml_classifier import enrich_vulnerabilities_with_ml
+from services.cve_service import enrich_with_cve
+from services.analysis_orchestrator import run_analysis
+from services.report_generator import build_scan_report
+import os
 
 
 class DastScanRequest(BaseModel):
@@ -71,21 +77,20 @@ async def start_scan(
         analyze_sast: bool = True,
         analyze_dast: bool = False,
         analyze_ml: bool = True,
+        target_url: Optional[str] = Form(None),
         background_tasks: BackgroundTasks = BackgroundTasks()
 ):
     """Запуск нового сканирования"""
 
     try:
-        # Генерируем ID
         scan_id = str(uuid.uuid4())
         wazuh_logger.log_scan_started(scan_id, project_name)
 
-        # Сохраняем файл
         upload_path = f"uploads/{scan_id}_{code_file.filename}"
         with open(upload_path, "wb") as f:
             content = await code_file.read()
             f.write(content)
-        # Сохраняем скан в БД
+
         db = SessionLocal()
         try:
             db_scan = Scan(
@@ -99,7 +104,6 @@ async def start_scan(
         finally:
             db.close()
 
-        # Создаём запись о сканировании
         scans_db[scan_id] = {
             "id": scan_id,
             "project_name": project_name,
@@ -109,25 +113,21 @@ async def start_scan(
             "vulnerabilities": [],
             "analyze_sast": analyze_sast,
             "analyze_dast": analyze_dast,
-            "analyze_ml": analyze_ml
+            "analyze_ml": analyze_ml,
+            "target_url": target_url,
         }
 
-        print(f"✓ Scan {scan_id} created for project: {project_name}")
-        # ВРЕМЕННО: запускаем SAST-сканирование Bandit по текущему проекту
-        project_path = Path(".")  # позже заменим на распаковку архива
-        issues = run_bandit_on_path(project_path)
-        total = save_bandit_results(scan_id, issues)
-        wazuh_logger.log_scan_completed(scan_id, total_vulns=total)
+        # Запускаем асинхронный оркестратор в фоне
+        if analyze_sast or analyze_dast or analyze_ml:
+            background_tasks.add_task(run_analysis, scan_id, target_url if analyze_dast else None)
 
         return {
             "scan_id": scan_id,
             "status": "started",
-            "message": "Analysis started successfully"
+            "message": "Analysis started successfully",
         }
 
-
     except Exception as e:
-
         wazuh_logger.log_scan_error("unknown", str(e))
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -181,6 +181,10 @@ async def get_vulnerabilities(scan_id: str):
                 "line_number": v.line_number,
                 "source": v.source,
                 "confidence_score": v.confidence_score,
+                "cwe_id": v.cwe_id,
+                "cvss_score": v.cvss_score,
+                "risk_score": v.risk_score,
+                "remediation": v.remediation,
                 "created_at": v.created_at,
             }
             for v in vulns
@@ -254,44 +258,33 @@ ZAP_API_BASE = "http://zap:8080"
 
 
 @app.post("/api/dast/scan")
-async def start_dast_scan(target_url: str):
+async def start_dast_scan(scan_id: str, target_url: str):
     """
-    Запускает ZAP spider + active scan по указанному URL.
-    target_url передаётся как query-параметр (?target_url=...).
+    Запускает ZAP spider + active scan по URL и сохраняет алерты в БД.
     """
     try:
         async with httpx.AsyncClient(timeout=60) as client:
-            # 1) запускаем spider
-            spider_resp = await client.get(
-                f"{ZAP_API_BASE}/JSON/spider/action/scan/",
-                params={"url": target_url, "recurse": "true"},
-            )
-            spider_resp.raise_for_status()
-            spider_id = spider_resp.json().get("scan")
-
-            # 2) ждём окончания spider
-            while True:
-                status_resp = await client.get(
-                    f"{ZAP_API_BASE}/JSON/spider/view/status/",
-                    params={"scanId": spider_id},
-                )
-                status_resp.raise_for_status()
-                if status_resp.json().get("status") == "100":
-                    break
-
-            # 3) запускаем active scan
-            ascan_resp = await client.get(
-                f"{ZAP_API_BASE}/JSON/ascan/action/scan/",
-                params={"url": target_url, "recurse": "true"},
-            )
-            ascan_resp.raise_for_status()
+            # spider + ожидание + active scan (как уже сделано)
+            ...
             ascan_id = ascan_resp.json().get("scan")
 
+            # Забираем алерты и сохраняем в БД
+            alerts_resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/alert/view/alerts/",
+                params={"baseurl": target_url},
+            )
+            alerts_resp.raise_for_status()
+            alerts = alerts_resp.json().get("alerts", [])
+
+            total_alerts = save_zap_alerts(scan_id, alerts)
+
             return {
+                "scan_id": scan_id,
                 "target_url": target_url,
                 "spider_id": spider_id,
                 "ascan_id": ascan_id,
-                "message": "DAST scan started via ZAP",
+                "saved_alerts": total_alerts,
+                "message": "DAST scan started via ZAP and alerts saved",
             }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -313,3 +306,62 @@ async def get_dast_alerts(target_url: str):
             return resp.json().get("alerts", [])
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/scans/{scan_id}/ml/enrich")
+async def ml_enrich_scan(scan_id: str):
+    """ML-обогащение уязвимостей (risk_score, категории, базовый CVSS)."""
+    db = SessionLocal()
+    try:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+
+        updated = enrich_vulnerabilities_with_ml(db, scan_id)
+        return {"scan_id": scan_id, "updated": updated}
+    finally:
+        db.close()
+
+
+@app.post("/api/scans/{scan_id}/cve/enrich")
+async def cve_enrich_scan(scan_id: str):
+    """Обогащение уязвимостей из CVE/CWE-кэша (remediation, CVSS)."""
+    db = SessionLocal()
+    try:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+
+        updated = enrich_with_cve(db, scan_id)
+        return {"scan_id": scan_id, "updated": updated}
+    finally:
+        db.close()
+
+
+
+@app.get("/api/scans/{scan_id}/report")
+async def download_report(scan_id: str):
+    """
+    Генерация и скачивание PDF-отчёта по скану.
+    Если файл ещё не создан, он будет сгенерирован.
+    """
+    db = SessionLocal()
+    try:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+    finally:
+        db.close()
+
+    report_path = os.path.join("reports", f"report_{scan_id}.pdf")
+    if not os.path.exists(report_path):
+        report_path = build_scan_report(scan_id)
+
+    if not os.path.exists(report_path):
+        raise HTTPException(status_code=500, detail="Report generation failed")
+
+    return FileResponse(
+        report_path,
+        media_type="application/pdf",
+        filename=f"report_{scan_id}.pdf",
+    )

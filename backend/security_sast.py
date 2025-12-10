@@ -8,21 +8,26 @@ from models import Vulnerability
 from database import SessionLocal
 
 
+# backend/security_sast.py
 def run_bandit_on_path(target_path: Path) -> List[Dict[str, Any]]:
-    """Запускает Bandit по папке и возвращает список найденных проблем."""
+    """Запускает Bandit по папке или одному файлу и возвращает список найденных проблем."""
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         report_path = Path(tmp.name)
 
     cmd = [
         "bandit",
-        "-r",
-        str(target_path),
-        "-f",
-        "json",
-        "-o",
-        str(report_path),
+        "-f", "json",
+        "-o", str(report_path),
         "--quiet",
     ]
+
+    if target_path.is_dir():
+        # Рекурсивно по директории
+        cmd.extend(["-r", str(target_path)])
+    else:
+        # Только один файл
+        cmd.append(str(target_path))
+
     subprocess.run(cmd, check=False)
 
     if not report_path.exists():
