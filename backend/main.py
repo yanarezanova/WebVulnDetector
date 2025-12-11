@@ -84,7 +84,7 @@ async def start_scan(
 
     try:
         scan_id = str(uuid.uuid4())
-        wazuh_logger.log_scan_started(scan_id, project_name)
+
 
         upload_path = f"uploads/{scan_id}_{code_file.filename}"
         with open(upload_path, "wb") as f:
@@ -103,6 +103,8 @@ async def start_scan(
             db.commit()
         finally:
             db.close()
+
+        wazuh_logger.log_scan_started(scan_id, project_name)
 
         scans_db[scan_id] = {
             "id": scan_id,

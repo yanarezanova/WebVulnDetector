@@ -15,8 +15,15 @@ import httpx
 from pathlib import Path
 from zipfile import ZipFile
 import os
+import httpx
+import asyncio
+import time
+from httpx import ConnectError, ReadTimeout
 
 ZAP_API_BASE = "http://zap:8080"
+DAST_DEADLINE_SECONDS = 120      # общий дедлайн на DAST ~3 минут
+DAST_STATUS_POLL_INTERVAL = 5        # опрос статуса каждые 5 секунд
+DAST_MAX_STATUS_CHECKS = 20          # максимум 20 опросов ascan/status
 
 def _prepare_sast_target(scan: Scan) -> Path:
     """
@@ -71,10 +78,39 @@ async def run_analysis(scan_id: str, target_url: Optional[str] = None):
         total_vulns += save_bandit_results(scan_id, issues)
 
         # 2. DAST (опционально)
+        # 2. DAST (опционально)
+        # внутри run_analysis, в блоке "if target_url:"
+
         if target_url:
+            dast_timeout = False
+            dast_start_ts = time.time()
+
             try:
-                async with httpx.AsyncClient(timeout=60) as client:
-                    # Spider
+                timeout = httpx.Timeout(connect=3.0, read=20.0, write=10.0, pool=20.0)
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    # 2.0 Полностью отключаем все сканеры и включаем только лёгкие (SQLi + XSS)
+                    try:
+                        # Выключить все активные правила
+                        await client.get(
+                            f"{ZAP_API_BASE}/JSON/ascan/action/disableAllScanners/",
+                        )
+
+                        # Включить только нужные ID:
+                        # 40018 — SQL Injection (generic) [web:49][web:58]
+                        # 40012 — Reflected XSS [web:50][web:58]
+                        light_scanners = "40018,40012"
+                        await client.get(
+                            f"{ZAP_API_BASE}/JSON/ascan/action/enableScanners/",
+                            params={"ids": light_scanners},
+                        )
+                    except Exception as e:
+                        wazuh_logger.log_system_event(
+                            event_type="dast_config_warning",
+                            message=f"ZAP scanner tuning failed: {e}",
+                            severity="warning",
+                        )
+
+                    # 2.1 Spider (тоже под общим дедлайном)
                     spider_resp = await client.get(
                         f"{ZAP_API_BASE}/JSON/spider/action/scan/",
                         params={"url": target_url, "maxChildren": 10},
@@ -82,29 +118,125 @@ async def run_analysis(scan_id: str, target_url: Optional[str] = None):
                     spider_resp.raise_for_status()
                     spider_id = spider_resp.json().get("scan")
 
-                    # Active scan
-                    ascan_resp = await client.get(
-                        f"{ZAP_API_BASE}/JSON/ascan/action/scan/",
-                        params={"url": target_url},
-                    )
-                    ascan_resp.raise_for_status()
-                    ascan_id = ascan_resp.json().get("scan")
+                    while True:
+                        if time.time() - dast_start_ts > DAST_DEADLINE_SECONDS:
+                            dast_timeout = True
+                            wazuh_logger.log_system_event(
+                                event_type="dast_timeout",
+                                message=f"DAST spider deadline reached for scan {scan_id}",
+                                severity="warning",
+                            )
+                            break
 
-                    # Alerts
+                        status_resp = await client.get(
+                            f"{ZAP_API_BASE}/JSON/spider/view/status/",
+                            params={"scanId": spider_id},
+                        )
+                        status_resp.raise_for_status()
+                        status = int(status_resp.json().get("status", "0"))
+                        if status >= 100:
+                            break
+                        await asyncio.sleep(DAST_STATUS_POLL_INTERVAL)
+
+                    # 2.2 Active scan – очень короткий
+                    if not dast_timeout:
+                        ascan_resp = await client.get(
+                            f"{ZAP_API_BASE}/JSON/ascan/action/scan/",
+                            params={
+                                "url": target_url,
+                                "recurse": True,
+                                "inScopeOnly": False,
+                                "maxDuration": 2,  # примерно до 2 минут максимум
+                            },
+                        )
+                        ascan_resp.raise_for_status()
+                        ascan_id = ascan_resp.json().get("scan")
+
+                        checks = 0
+                        while True:
+                            if time.time() - dast_start_ts > DAST_DEADLINE_SECONDS:
+                                dast_timeout = True
+                                # Пытаемся аккуратно остановить скан
+                                try:
+                                    await client.get(
+                                        f"{ZAP_API_BASE}/JSON/ascan/action/stop/",
+                                        params={"scanId": ascan_id},
+                                    )
+                                except Exception:
+                                    pass
+
+                                wazuh_logger.log_system_event(
+                                    event_type="dast_timeout",
+                                    message=(
+                                        f"DAST ascan deadline reached for scan {scan_id}, "
+                                        f"scanId={ascan_id}"
+                                    ),
+                                    severity="warning",
+                                )
+                                break
+
+                            ascan_status_resp = await client.get(
+                                f"{ZAP_API_BASE}/JSON/ascan/view/status/",
+                                params={"scanId": ascan_id},
+                            )
+                            ascan_status_resp.raise_for_status()
+                            status = int(ascan_status_resp.json().get("status", "0"))
+                            if status >= 100:
+                                break
+
+                            checks += 1
+                            if checks >= DAST_MAX_STATUS_CHECKS:
+                                dast_timeout = True
+                                try:
+                                    await client.get(
+                                        f"{ZAP_API_BASE}/JSON/ascan/action/stop/",
+                                        params={"scanId": ascan_id},
+                                    )
+                                except Exception:
+                                    pass
+                                wazuh_logger.log_system_event(
+                                    event_type="dast_timeout",
+                                    message=(
+                                        f"DAST ascan max_checks reached for scan {scan_id}, "
+                                        f"scanId={ascan_id}, last_status={status}"
+                                    ),
+                                    severity="warning",
+                                )
+                                break
+
+                            await asyncio.sleep(DAST_STATUS_POLL_INTERVAL)
+
+                    # 2.3 Забираем алерты (они будут и от пассивного скана)
                     alerts_resp = await client.get(
                         f"{ZAP_API_BASE}/JSON/alert/view/alerts/",
                         params={"baseurl": target_url},
                     )
                     alerts_resp.raise_for_status()
-                    alerts = alerts_resp.json().get("alerts", [])
-                    total_vulns += save_zap_alerts(scan_id, alerts)
+                    all_alerts = alerts_resp.json().get("alerts", [])
+
+                    alerts = [
+                        a for a in all_alerts
+                        if (a.get("url") or "").startswith(target_url)
+                    ]
+                    saved = save_zap_alerts(scan_id, alerts)
+                    total_vulns += saved
 
                     wazuh_logger.log_system_event(
-                        event_type="dast_completed",
-                        message=f"DAST completed for scan {scan_id}, "
-                                f"spider_id={spider_id}, ascan_id={ascan_id}",
-                        severity="info",
+                        event_type="dast_completed" if not dast_timeout else "dast_partial",
+                        message=(
+                            f"DAST finished for scan {scan_id}, "
+                            f"alerts_total={len(all_alerts)}, alerts_saved={saved}, "
+                            f"timeout={dast_timeout}"
+                        ),
+                        severity="info" if not dast_timeout else "warning",
                     )
+
+            except (ConnectError, ReadTimeout) as e:
+                wazuh_logger.log_system_event(
+                    event_type="dast_zap_unreachable",
+                    message=f"DAST error for scan {scan_id}: {e}",
+                    severity="error",
+                )
             except Exception as e:
                 wazuh_logger.log_system_event(
                     event_type="dast_error",

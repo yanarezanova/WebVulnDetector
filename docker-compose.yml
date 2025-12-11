@@ -32,6 +32,8 @@ services:
   zap:
     image: zaproxy/zap-stable
     container_name: webvuln_zap
+    environment:
+      - JAVA_TOOL_OPTIONS=-Xms512m -Xmx1024m
     command:
       [
         "zap.sh",
@@ -51,6 +53,7 @@ services:
       - "8080:8080"
     depends_on:
       - backend
+
 
 
 

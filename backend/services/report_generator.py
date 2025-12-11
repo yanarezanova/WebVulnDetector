@@ -1,12 +1,10 @@
-# backend/services/report_generator.py
-
 import os
 from datetime import datetime
 from typing import Dict, List
 
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
@@ -33,6 +31,7 @@ def _severity_key(v: Vulnerability) -> int:
 
 
 def _build_summary(vulns: List[Vulnerability]) -> Dict[str, int]:
+    summary = {"Critical": 0, "High": 0, "Medium": 2, "Low": 0, "Info": 0}
     summary = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
     for v in vulns:
         sev = (v.severity or "").title()
@@ -70,19 +69,29 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
 
         summary = _build_summary(vulns)
 
+        # Альбомная ориентация страницы
         doc = SimpleDocTemplate(
             output_path,
-            pagesize=A4,
+            pagesize=landscape(A4),
             leftMargin=40,
             rightMargin=40,
             topMargin=40,
             bottomMargin=40,
         )
         styles = getSampleStyleSheet()
+
+        # Компактный стиль текста для ячеек таблицы
+        table_style_text = ParagraphStyle(
+            "TableText",
+            parent=styles["Normal"],
+            fontSize=7,
+            leading=8,
+        )
+
         story = []
 
         # 1. Титульный блок
-        title = f"WebVulnDetector Report"
+        title = "WebVulnDetector Report"
         story.append(Paragraph(title, styles["Title"]))
         story.append(Spacer(1, 12))
 
@@ -110,7 +119,7 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
             story.append(Paragraph("Vulnerabilities", styles["Heading2"]))
             story.append(Spacer(1, 6))
 
-            table_data = [
+            table_data: List[List] = [
                 [
                     "#",
                     "Type",
@@ -126,24 +135,51 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
             ]
 
             for idx, v in enumerate(
-                sorted(vulns, key=lambda x: (-_severity_key(x), -(x.risk_score or 0.0)))
-            , start=1):
-                desc = (v.description or "")[:120]
+                    sorted(
+                        vulns,
+                        key=lambda x: (-_severity_key(x), -(x.risk_score or 0.0)),
+                    ),
+                    start=1,
+            ):
+                # текст для колонок
+                type_text = (v.vuln_type or "")
+                file_text = (v.affected_file or "")[:80]
+                desc_text = (v.description or "").replace("\n", " ")[:300]
+
+                # заворачиваем длинные поля в Paragraph, чтобы они не вылезали из ячеек
+                type_par = Paragraph(type_text, table_style_text)
+                file_par = Paragraph(file_text, table_style_text)
+                desc_par = Paragraph(desc_text, table_style_text)
+
                 row = [
-                    str(idx),
-                    v.vuln_type or "",
-                    v.severity or "",
-                    (v.affected_file or "")[:40],
+                    str(idx),  # #
+                    type_par,  # Type (с переносами)
+                    v.severity or "",  # Severity
+                    file_par,  # File
                     str(v.line_number) if v.line_number is not None else "",
                     v.source or "",
                     f"{v.risk_score:.1f}" if v.risk_score is not None else "",
                     f"{v.cvss_score:.1f}" if v.cvss_score is not None else "",
                     v.cwe_id or "",
-                    desc,
+                    desc_par,  # Description
                 ]
                 table_data.append(row)
 
-            table = Table(table_data, repeatRows=1)
+            # Подбираем ширины колонок под landscape A4
+            col_widths = [
+                25,   # #
+                70,   # Type
+                55,   # Severity
+                130,  # File
+                30,   # Line
+                50,   # Source
+                40,   # Risk
+                40,   # CVSS
+                55,   # CWE
+                220,  # Description
+            ]
+
+            table = Table(table_data, colWidths=col_widths, repeatRows=1)
             table.setStyle(
                 TableStyle(
                     [
@@ -151,8 +187,8 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
                         ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
                         ("ALIGN", (0, 0), (-1, -1), "LEFT"),
                         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                        ("FONTSIZE", (0, 0), (-1, 0), 9),
-                        ("FONTSIZE", (0, 1), (-1, -1), 8),
+                        ("FONTSIZE", (0, 0), (-1, 0), 8),
+                        ("FONTSIZE", (0, 1), (-1, -1), 7),
                         ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
                         ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ]
