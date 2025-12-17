@@ -1,5 +1,5 @@
 // Базовый URL backend. Если фронт крутится в том же origin через Nginx — можно оставить пустую строку.
-const API_BASE = "http://localhost:8000";
+const API_BASE = "";
 
 const form = document.getElementById("scanForm");
 const statusCard = document.getElementById("statusCard");

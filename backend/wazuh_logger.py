@@ -1,10 +1,12 @@
 """
 Pseudo Wazuh SIEM Logger
-Пока что логирует события в консоль, позже заменим на отправку в Wazuh.
+Логирует события в консоль, БД и локальный файл.
 """
 
+import os
 from datetime import datetime
 from typing import Dict, Any, Optional
+
 from database import SessionLocal
 from models import WazuhLog
 
@@ -12,8 +14,28 @@ from models import WazuhLog
 class WazuhLogger:
     """Логгер событий сканирования"""
 
-    def __init__(self, source: str = "WebVulnDetector"):
+    def __init__(
+        self,
+        source: str = "WebVulnDetector",
+        log_dir: str = "logs",
+        log_file_name: str = "wazuh_events.log",
+    ):
         self.source = source
+        self.log_dir = log_dir
+        self.log_file_name = log_file_name
+
+        # Готовим директорию для логов
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.log_file_path = os.path.join(self.log_dir, self.log_file_name)
+
+    def _write_to_file(self, line: str) -> None:
+        """Дополнительная запись события в локальный файл (одна строка)."""
+        try:
+            with open(self.log_file_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception as e:
+            # Не роняем приложение из‑за проблем с файловым логированием
+            print(f"[LOGGER FILE ERROR] {e}")
 
     def _save_log(
         self,
@@ -23,10 +45,24 @@ class WazuhLogger:
         scan_id: Optional[str] = None,
         event_data: Optional[Dict[str, Any]] = None,
     ):
-        """Сохранение события в БД + вывод в консоль"""
+        """
+        Сохранение события:
+        - в консоль,
+        - в локальный файл logs/wazuh_events.log,
+        - в таблицу wazuh_logs в БД.
+        """
         ts = datetime.utcnow().isoformat()
-        print(f"[{ts}] [{severity.upper()}] {event_type}: {message}")
 
+        # Строка для консоли / файла
+        line = f"[{ts}] [{severity.upper()}] {event_type}: {message}"
+
+        # Консоль
+        print(line)
+
+        # Файл
+        self._write_to_file(line)
+
+        # БД
         db = SessionLocal()
         try:
             log = WazuhLog(
@@ -39,7 +75,7 @@ class WazuhLogger:
             db.add(log)
             db.commit()
         except Exception as e:
-            print(f"[LOGGER ERROR] {e}")
+            print(f"[LOGGER DB ERROR] {e}")
             db.rollback()
         finally:
             db.close()

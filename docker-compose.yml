@@ -16,8 +16,8 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: webvuln_backend
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     environment:
       DATABASE_URL: postgresql://admin:admin123@postgres:5432/webvuln
       ENVIRONMENT: production
@@ -27,6 +27,7 @@ services:
       - ./backend:/app
       - reports:/app/reports
       - uploads:/app/uploads
+      - webvuln_logs:/app/logs
     command: uvicorn main:app --host 0.0.0.0 --port 8000
 
   zap:
@@ -49,16 +50,37 @@ services:
         "-config",
         "api.addrs.addr.regex=true"
       ]
-    ports:
-      - "8080:8080"
+    expose:
+      - "8080"
     depends_on:
       - backend
 
+  nginx:
+    image: nginx:alpine
+    container_name: webvuln_nginx
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+      - zap
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./frontend:/usr/share/nginx/html:ro
+      - webvuln_logs:/var/log/nginx
 
-
-
+  wazuh-agent:
+    image: wazuh/wazuh-agent:4.14.1
+    container_name: wazuh-agent
+    restart: unless-stopped
+    environment:
+      WAZUH_MANAGER: "217.114.8.127"
+      WAZUH_AGENT_NAME: "WebVulnDetector"
+    volumes:
+      - ./wazuh/ossec.conf:/var/ossec/etc/ossec.conf:ro
+      - webvuln_logs:/var/log/WebVulnDetector:ro
 
 volumes:
   postgres_data:
   reports:
   uploads:
+  webvuln_logs:
