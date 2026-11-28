@@ -1,7 +1,4 @@
-"""
-WebVulnDetector - Main FastAPI Application
-День 1: Backend Infrastructure
-"""
+
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
 from fastapi.middleware.cors import CORSMiddleware

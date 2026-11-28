@@ -4,7 +4,7 @@ from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 from models import Vulnerability
 
-# Простейший кэш по CWE (можно расширить под курсовую)
+# Простейший кэш по CWE
 CVE_CACHE: Dict[str, Dict[str, Any]] = {
     "CWE-89": {
         "name": "SQL Injection",

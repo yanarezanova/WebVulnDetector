@@ -1,5 +1,5 @@
-// Базовый URL backend. Если фронт крутится в том же origin через Nginx — можно оставить пустую строку.
-const API_BASE = "";
+
+const API_BASE = window.location.origin;
 
 const form = document.getElementById("scanForm");
 const statusCard = document.getElementById("statusCard");
@@ -54,7 +54,7 @@ form.addEventListener("submit", async (e) => {
     try {
         setScanUIState("starting");
 
-        const resp = await fetch(`${API_BASE}/api/scans/start?analyze_sast=${chkSast}&analyze_dast=${chkDast}&analyze_ml=${chkMl}`, {
+        const resp = await fetch(`/api/scans/start?analyze_sast=${chkSast}&analyze_dast=${chkDast}&analyze_ml=${chkMl}`, {
             method: "POST",
             body: formData,
         });
@@ -75,7 +75,6 @@ form.addEventListener("submit", async (e) => {
         summaryCard.style.display = "none";
         downloadReportBtn.disabled = true;
 
-        // Стартуем опрос статуса
         if (statusPollTimer) {
             clearInterval(statusPollTimer);
         }
@@ -112,7 +111,7 @@ async function pollScanStatus() {
     if (!currentScanId) return;
 
     try {
-        const resp = await fetch(`${API_BASE}/api/scans/${currentScanId}/status`);
+        const resp = await fetch(`/api/scans/${currentScanId}/status`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
 
@@ -143,11 +142,10 @@ async function pollScanStatus() {
 
 async function loadVulnerabilities(scanId) {
     try {
-        const resp = await fetch(`${API_BASE}/api/scans/${scanId}/vulnerabilities`);
+        const resp = await fetch(`/api/scans/${scanId}/vulnerabilities`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const vulns = await resp.json();
 
-        // Очистка таблицы
         vulnTableBody.innerHTML = "";
 
         const summary = {
@@ -199,7 +197,6 @@ async function loadVulnerabilities(scanId) {
     }
 }
 
-// Простая защита от XSS в таблице
 function escapeHtml(str) {
     return String(str)
         .replace(/&/g, "&amp;")
@@ -208,9 +205,8 @@ function escapeHtml(str) {
         .replace(/"/g, "&quot;");
 }
 
-// Кнопка скачивания отчёта
 downloadReportBtn.addEventListener("click", () => {
     if (!currentScanId) return;
-    const url = `${API_BASE}/api/scans/${currentScanId}/report`;
+    const url = `/api/scans/${currentScanId}/report`;
     window.open(url, "_blank");
 });

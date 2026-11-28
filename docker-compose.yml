@@ -68,16 +68,7 @@ services:
       - ./frontend:/usr/share/nginx/html:ro
       - webvuln_logs:/var/log/nginx
 
-  wazuh-agent:
-    image: wazuh/wazuh-agent:4.14.1
-    container_name: wazuh-agent
-    restart: unless-stopped
-    environment:
-      WAZUH_MANAGER: "217.114.8.127"
-      WAZUH_AGENT_NAME: "WebVulnDetector"
-    volumes:
-      - ./wazuh/ossec.conf:/var/ossec/etc/ossec.conf:ro
-      - webvuln_logs:/var/log/WebVulnDetector:ro
+ 
 
 volumes:
   postgres_data:

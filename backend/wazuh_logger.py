@@ -1,8 +1,3 @@
-"""
-Pseudo Wazuh SIEM Logger
-Логирует события в консоль, БД и локальный файл.
-"""
-
 import os
 from datetime import datetime
 from typing import Dict, Any, Optional
