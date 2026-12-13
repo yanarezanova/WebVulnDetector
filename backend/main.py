@@ -1,43 +1,28 @@
 
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form, Depends, Request
-from fastapi.responses import Response
-from starlette.concurrency import run_in_threadpool
-import asyncio
-from contextlib import suppress
-import shutil
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+import os
 import uuid
-from uuid import UUID
 from datetime import datetime
 from typing import Optional
 from pathlib import Path
-from database import SessionLocal, init_db
-from security_semgrep import semgrep_executable
-from models import Scan, ScannerReport, User, Vulnerability
-from sqlalchemy import func
-from sqlalchemy.orm import selectinload
-from account_routes import router as account_router
-from finding_review_routes import router as finding_review_router
-from services.finding_review import effective_category, label_map
+from security_sast import run_bandit_on_path, save_bandit_results
+from database import SessionLocal
+from models import Scan, Vulnerability
+import httpx
+from pydantic import BaseModel
+from security_dast import save_zap_alerts
 from services.ml_classifier import enrich_vulnerabilities_with_ml
 from services.cve_service import enrich_with_cve
-from services.greenbone_reports import read_greenbone
 from services.analysis_orchestrator import run_analysis
 from services.report_generator import build_scan_report
-from services.project_upload import InvalidProject, ProjectTooLarge, save_project
-from services.scan_heartbeat import monitor_scan_states, synchronize_scan_states
-from services.upload_retention import purge_finished_uploads
-from services.topic_suggestion import compare_bandit_topics, suggest_bandit_topic
-from services.openvas_report_import import (
-    MAX_OPENVAS_REPORT_BYTES, InvalidOpenvasReport, add_openvas_report, parse_openvas_report,
-)
-from services.zap_report_import import MAX_ZAP_REPORT_BYTES, InvalidZapReport, add_zap_report, parse_zap_report
-from services.scan_access import (
-    require_owned_scan, require_same_origin, require_scan_results,
-)
+import os
 
-from services.user_access import record_audit, require_user
 
+class DastScanRequest(BaseModel):
+    target_url: str
 
 # Инициализация
 app = FastAPI(
@@ -46,17 +31,17 @@ app = FastAPI(
     version="0.1.0"
 )
 
-app.include_router(account_router)
-app.include_router(finding_review_router)
+# CORS для фронтенда
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-
-@app.middleware("http")
-async def prevent_scan_caching(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store"
-    return response
-
+# Временное хранилище (до БД)
+scans_db = {}
 
 # Создаём папки если нет
 Path("reports").mkdir(exist_ok=True)
@@ -82,30 +67,26 @@ from wazuh_logger import wazuh_logger
 # SCANS API
 # ═══════════════════════════════════════════════════════════════════
 
-@app.post("/api/scans/start", dependencies=[Depends(require_same_origin)])
+@app.post("/api/scans/start")
 async def start_scan(
-        user: User = Depends(require_user),
         project_name: str = Form(...),
         code_file: UploadFile = File(...),
         analyze_sast: bool = True,
-        analyze_semgrep: bool = False,
         analyze_dast: bool = False,
         analyze_ml: bool = True,
         target_url: Optional[str] = Form(None),
         background_tasks: BackgroundTasks = BackgroundTasks()
 ):
-    """Запуск нового сканирования."""
-    if not (analyze_sast or analyze_semgrep or analyze_dast):
-        raise HTTPException(status_code=422, detail="Выберите хотя бы один вид проверки.")
-    if analyze_semgrep and not shutil.which(semgrep_executable()):
-        raise HTTPException(status_code=503, detail="Semgrep не установлен на сервере приложения.")
-    if analyze_dast and not (target_url and target_url.strip()):
-        raise HTTPException(status_code=422, detail="Для динамической проверки нужен адрес.")
+    """Запуск нового сканирования"""
 
     try:
         scan_id = str(uuid.uuid4())
-        path = await run_in_threadpool(save_project, code_file.file, code_file.filename, code_file.size, scan_id)
-        upload_path = str(path)
+
+
+        upload_path = f"uploads/{scan_id}_{code_file.filename}"
+        with open(upload_path, "wb") as f:
+            content = await code_file.read()
+            f.write(content)
 
         db = SessionLocal()
         try:
@@ -113,28 +94,31 @@ async def start_scan(
                 id=scan_id,
                 project_name=project_name,
                 status="pending",
-                heartbeat_at=datetime.utcnow(),
                 file_path=upload_path,
-                discard_upload=True,
-                owner_user_id=user.id,
             )
             db.add(db_scan)
-            db.flush()
-            record_audit(db, "scan_started", user.id, scan_id=scan_id)
             db.commit()
-        except Exception:
-            db.rollback()
-            shutil.rmtree(path.parent)
-            raise
         finally:
             db.close()
 
         wazuh_logger.log_scan_started(scan_id, project_name)
 
-        background_tasks.add_task(
-            run_analysis, scan_id, target_url.strip() if analyze_dast else None,
-            classify_findings=analyze_ml, analyze_bandit=analyze_sast, analyze_semgrep=analyze_semgrep,
-        )
+        scans_db[scan_id] = {
+            "id": scan_id,
+            "project_name": project_name,
+            "status": "pending",
+            "started_at": datetime.utcnow().isoformat(),
+            "file_path": upload_path,
+            "vulnerabilities": [],
+            "analyze_sast": analyze_sast,
+            "analyze_dast": analyze_dast,
+            "analyze_ml": analyze_ml,
+            "target_url": target_url,
+        }
+
+        # Запускаем асинхронный оркестратор в фоне
+        if analyze_sast or analyze_dast or analyze_ml:
+            background_tasks.add_task(run_analysis, scan_id, target_url if analyze_dast else None)
 
         return {
             "scan_id": scan_id,
@@ -142,21 +126,19 @@ async def start_scan(
             "message": "Analysis started successfully",
         }
 
-    except ProjectTooLarge as e:
-        raise HTTPException(status_code=413, detail=str(e)) from e
-    except InvalidProject as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         wazuh_logger.log_scan_error("unknown", str(e))
-        raise HTTPException(status_code=500, detail="Не удалось запустить проверку.") from e
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/scans/{scan_id}/status")
-async def get_scan_status(scan_id: str, user: User = Depends(require_user)):
+async def get_scan_status(scan_id: str):
     """Получить статус сканирования из БД"""
     db = SessionLocal()
     try:
-        scan = require_owned_scan(db, scan_id, user.id)
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
         return {
             "id": scan.id,
             "project_name": scan.project_name,
@@ -165,7 +147,6 @@ async def get_scan_status(scan_id: str, user: User = Depends(require_user)):
             "started_at": scan.started_at,
             "finished_at": scan.finished_at,
             "file_path": scan.file_path,
-            "greenbone": _linked_greenbone_status(scan),
         }
     finally:
         db.close()
@@ -173,97 +154,50 @@ async def get_scan_status(scan_id: str, user: User = Depends(require_user)):
 
 
 @app.get("/api/scans/{scan_id}/vulnerabilities")
-async def get_vulnerabilities(scan_id: str, user: User = Depends(require_user)):
+async def get_vulnerabilities(scan_id: str):
     """Получить найденные уязвимости из БД"""
     db = SessionLocal()
     try:
-        require_scan_results(db, scan_id, user.id)
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
 
         vulns = (
             db.query(Vulnerability)
-            .options(selectinload(Vulnerability.zap_detail))
             .filter(Vulnerability.scan_id == scan_id)
             .order_by(Vulnerability.created_at.asc())
             .all()
         )
 
-        labels = label_map(db, user.id)
         return [
             {
                 "id": v.id,
                 "scan_id": v.scan_id,
                 "vuln_type": v.vuln_type,
-                "scanner_title": v.scanner_title,
-                "scanner_rule_id": v.scanner_rule_id,
-                "scanner_result_id": v.scanner_result_id,
-                "scanner_report_id": v.scanner_report_id,
-                "scanner_severity_score": v.scanner_severity_score,
-                "category": category,
-                "classification_method": method,
-                "imported_from": v.imported_from,
                 "severity": v.severity,
                 "description": v.description,
                 "affected_file": v.affected_file,
                 "line_number": v.line_number,
-                "http_method": v.zap_detail.http_method if v.zap_detail else None,
-                "parameter": v.zap_detail.parameter if v.zap_detail else None,
                 "source": v.source,
                 "confidence_score": v.confidence_score,
                 "cwe_id": v.cwe_id,
                 "cvss_score": v.cvss_score,
-                "cvss_source": "legacy_unverified" if v.cvss_score is not None else None,
                 "risk_score": v.risk_score,
                 "remediation": v.remediation,
                 "created_at": v.created_at,
             }
             for v in vulns
-            for category, method in [effective_category(v, labels)]
         ]
     finally:
         db.close()
 
 
-@app.get("/api/scans/{scan_id}/scanner-reports")
-def list_scanner_reports(scan_id: str, user: User = Depends(require_user)):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-        counts = db.query(
-            Vulnerability.scanner_report_id.label("report_id"), func.count(Vulnerability.id).label("total"),
-        ).filter(Vulnerability.scan_id == scan_id).group_by(Vulnerability.scanner_report_id).subquery()
-        rows = db.query(ScannerReport, counts.c.total).outerjoin(
-            counts, counts.c.report_id == ScannerReport.id,
-        ).filter(ScannerReport.scan_id == scan_id).order_by(ScannerReport.created_at, ScannerReport.id).all()
-        return [{
-            "id": report.id, "scanner": report.scanner, "origin": report.origin,
-            "received_count": report.received_count, "finding_count": count or 0, "created_at": report.created_at,
-        } for report, count in rows]
-
-
-@app.get("/api/scans/{scan_id}/vulnerabilities/{finding_id}/topic-suggestion")
-def get_topic_suggestion(
-    scan_id: str, finding_id: str, compare: bool = False, user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-        finding = db.query(Vulnerability).filter_by(id=finding_id, scan_id=scan_id, source="SAST").one_or_none()
-        if finding is None:
-            raise HTTPException(status_code=404, detail="Замечание Bandit не найдено.")
-        description = finding.description or ""
-    if compare:
-        return compare_bandit_topics(description)
-    try:
-        return suggest_bandit_topic(description)
-    except (OSError, ValueError, KeyError) as error:
-        raise HTTPException(status_code=503, detail="Экспериментальная модель сейчас недоступна.") from error
-
-
 @app.get("/api/scans/")
-async def list_scans(user: User = Depends(require_user)):
-    """Возвращает задания учётной записи."""
+async def list_scans():
+    """Список всех сканов из БД"""
     db = SessionLocal()
     try:
-        scans = (db.query(Scan).filter_by(owner_user_id=user.id)
-                 .order_by(Scan.uploaded_at.desc(), Scan.id.desc()).all())
+        scans = db.query(Scan).order_by(Scan.uploaded_at.desc()).all()
         return [
             {
                 "id": s.id,
@@ -286,10 +220,6 @@ async def list_scans(user: User = Depends(require_user)):
 
 @app.on_event("startup")
 async def startup_event():
-    init_db()
-    await run_in_threadpool(synchronize_scan_states)
-    await run_in_threadpool(purge_finished_uploads)
-    app.state.scan_monitor = asyncio.create_task(monitor_scan_states())
     print("\n🚀 WebVulnDetector Backend Starting...")
     print(f"📍 Docs: http://localhost:8000/docs")
     print(f"📍 ReDoc: http://localhost:8000/redoc")
@@ -304,9 +234,6 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    app.state.scan_monitor.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.scan_monitor
     print("\n🛑 WebVulnDetector Backend Stopping...\n")
 
 
@@ -319,18 +246,75 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "main:app",
-        host="127.0.0.1",
+        host="0.0.0.0",
         port=8000,
         reload=True
     )
 
 
-@app.post("/api/scans/{scan_id}/ml/enrich", dependencies=[Depends(require_same_origin)])
-async def ml_enrich_scan(scan_id: str, user: User = Depends(require_user)):
-    """Обновляет категории замечаний и внутренний приоритет."""
+ZAP_API_BASE = "http://zap:8080"
+
+
+
+@app.post("/api/dast/scan")
+async def start_dast_scan(scan_id: str, target_url: str):
+    """
+    Запускает ZAP spider + active scan по URL и сохраняет алерты в БД.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            # spider + ожидание + active scan (как уже сделано)
+            ...
+            ascan_id = ascan_resp.json().get("scan")
+
+            # Забираем алерты и сохраняем в БД
+            alerts_resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/alert/view/alerts/",
+                params={"baseurl": target_url},
+            )
+            alerts_resp.raise_for_status()
+            alerts = alerts_resp.json().get("alerts", [])
+
+            total_alerts = save_zap_alerts(scan_id, alerts)
+
+            return {
+                "scan_id": scan_id,
+                "target_url": target_url,
+                "spider_id": spider_id,
+                "ascan_id": ascan_id,
+                "saved_alerts": total_alerts,
+                "message": "DAST scan started via ZAP and alerts saved",
+            }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/dast/alerts")
+async def get_dast_alerts(target_url: str):
+    """
+    Возвращает текущие алерты ZAP по указанному URL.
+    target_url передаётся как query-параметр (?target_url=...).
+    """
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                f"{ZAP_API_BASE}/JSON/alert/view/alerts/",
+                params={"baseurl": target_url},
+            )
+            resp.raise_for_status()
+            return resp.json().get("alerts", [])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/scans/{scan_id}/ml/enrich")
+async def ml_enrich_scan(scan_id: str):
+    """ML-обогащение уязвимостей (risk_score, категории, базовый CVSS)."""
     db = SessionLocal()
     try:
-        require_scan_results(db, scan_id, user.id)
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
 
         updated = enrich_vulnerabilities_with_ml(db, scan_id)
         return {"scan_id": scan_id, "updated": updated}
@@ -338,12 +322,14 @@ async def ml_enrich_scan(scan_id: str, user: User = Depends(require_user)):
         db.close()
 
 
-@app.post("/api/scans/{scan_id}/cve/enrich", dependencies=[Depends(require_same_origin)])
-async def cve_enrich_scan(scan_id: str, user: User = Depends(require_user)):
-    """Добавляет рекомендации из локального справочника CWE."""
+@app.post("/api/scans/{scan_id}/cve/enrich")
+async def cve_enrich_scan(scan_id: str):
+    """Обогащение уязвимостей из CVE/CWE-кэша (remediation, CVSS)."""
     db = SessionLocal()
     try:
-        require_scan_results(db, scan_id, user.id)
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
 
         updated = enrich_with_cve(db, scan_id)
         return {"scan_id": scan_id, "updated": updated}
@@ -352,188 +338,29 @@ async def cve_enrich_scan(scan_id: str, user: User = Depends(require_user)):
 
 
 
-@app.post("/api/scans/{scan_id}/zap-report", dependencies=[Depends(require_same_origin)])
-def import_zap_report(
-    scan_id: str, report_file: UploadFile = File(...), user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    if report_file.size is not None and report_file.size > MAX_ZAP_REPORT_BYTES:
-        raise HTTPException(status_code=413, detail="Размер JSON-отчёта не должен превышать 5 МиБ.")
-    data = report_file.file.read(MAX_ZAP_REPORT_BYTES + 1)
-    if len(data) > MAX_ZAP_REPORT_BYTES:
-        raise HTTPException(status_code=413, detail="Размер JSON-отчёта не должен превышать 5 МиБ.")
-    try:
-        alerts = parse_zap_report(data)
-    except InvalidZapReport as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-
-    with SessionLocal.begin() as db:
-        require_scan_results(db, scan_id, user.id, lock=True)
-        result = add_zap_report(db, scan_id, alerts, data)
-        record_audit(db, "zap_report_imported", user.id, scan_id=scan_id)
-        return result
-
-
-@app.post("/api/scans/{scan_id}/openvas-report", dependencies=[Depends(require_same_origin)])
-def import_openvas_report(
-    scan_id: str, report_file: UploadFile = File(...), user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    if report_file.size is not None and report_file.size > MAX_OPENVAS_REPORT_BYTES:
-        raise HTTPException(status_code=413, detail="Размер XML-отчёта не должен превышать 5 МиБ.")
-    data = report_file.file.read(MAX_OPENVAS_REPORT_BYTES + 1)
-    if len(data) > MAX_OPENVAS_REPORT_BYTES:
-        raise HTTPException(status_code=413, detail="Размер XML-отчёта не должен превышать 5 МиБ.")
-    return _store_openvas_report(scan_id, user.id, data, "openvas_report_imported")
-
-
-@app.post("/api/scans/{scan_id}/openvas/reports", dependencies=[Depends(require_same_origin)])
-def list_openvas_reports(
-    scan_id: str, username: str = Form(""), password: str = Form(""), user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    data = read_greenbone(username, password)
-    return {"reports": data.get("reports", [])}
-
-
-def _linked_greenbone_status(scan: Scan) -> dict | None:
-    if scan.greenbone_task_id is None:
-        return None
-    return {
-        "id": scan.greenbone_task_id, "name": scan.greenbone_task_name,
-        "status": scan.greenbone_status,
-        "report_received": bool(scan.greenbone_report_id and scan.greenbone_status == "Done"),
-    }
-
-
-@app.post("/api/scans/{scan_id}/openvas/tasks", dependencies=[Depends(require_same_origin)])
-def list_openvas_tasks(
-    scan_id: str, username: str = Form(""), password: str = Form(""), user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    data = read_greenbone(username, password, list_tasks=True)
-    return {"tasks": data.get("tasks", [])}
-
-
-@app.post("/api/scans/{scan_id}/openvas/link-task", dependencies=[Depends(require_same_origin)])
-def link_openvas_task(
-    scan_id: str, username: str = Form(""), password: str = Form(""), task_id: str = Form(""),
-    user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    try:
-        task_id = str(UUID(task_id))
-    except ValueError as error:
-        raise HTTPException(422, "Выберите задание OpenVAS.") from error
-    task = read_greenbone(username, password, task_id=task_id)
-    with SessionLocal.begin() as db:
-        scan = require_scan_results(db, scan_id, user.id, lock=True)
-        if scan.greenbone_task_id != task_id:
-            scan.greenbone_report_id = None
-        scan.greenbone_task_id = task_id
-        scan.greenbone_task_name = task["name"][:255]
-        scan.greenbone_status = task["status"][:32]
-        record_audit(db, "openvas_task_linked", user.id, scan_id=scan_id)
-        info = _linked_greenbone_status(scan)
-        info["report_received"] = bool(task.get("report_id") and task["report_id"] == scan.greenbone_report_id)
-        return info
-
-
-@app.post("/api/scans/{scan_id}/openvas/sync", dependencies=[Depends(require_same_origin)])
-def sync_openvas_task(
-    scan_id: str, username: str = Form(""), password: str = Form(""), user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        scan = require_scan_results(db, scan_id, user.id)
-        task_id = scan.greenbone_task_id
-        report_id = scan.greenbone_report_id
-    if not task_id:
-        raise HTTPException(409, "Сначала привяжите задание OpenVAS.")
-    task = read_greenbone(username, password, task_id=task_id, fetch_result=True, last_report_id=report_id)
-    xml = task.get("xml")
-    data = _openvas_xml_bytes(xml) if xml is not None else None
-    findings = _parse_openvas(data) if data is not None else None
-    with SessionLocal.begin() as db:
-        scan = require_scan_results(db, scan_id, user.id, lock=True)
-        if scan.greenbone_task_id != task_id:
-            raise HTTPException(409, "Привязка OpenVAS изменилась. Возобновите отслеживание.")
-        scan.greenbone_task_name = task["name"][:255]
-        scan.greenbone_status = task["status"][:32]
-        imported = None
-        if data is not None and task.get("report_id") != scan.greenbone_report_id:
-            imported = add_openvas_report(db, scan_id, findings, data)
-            scan.greenbone_report_id = task["report_id"]
-            record_audit(db, "openvas_report_received", user.id, scan_id=scan_id)
-        info = _linked_greenbone_status(scan)
-        info["report_received"] = bool(task.get("report_id") and task["report_id"] == scan.greenbone_report_id)
-        return {"task": info, "imported": imported}
-
-
-@app.post("/api/scans/{scan_id}/openvas/pull-report", dependencies=[Depends(require_same_origin)])
-def pull_openvas_report(
-    scan_id: str, username: str = Form(""), password: str = Form(""), report_id: str = Form(""),
-    user: User = Depends(require_user),
-):
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
-    try:
-        report_id = str(UUID(report_id))
-    except ValueError as error:
-        raise HTTPException(422, "Выберите завершённый отчёт OpenVAS.") from error
-    report = read_greenbone(username, password, report_id)
-    data = _openvas_xml_bytes(report.get("xml"))
-    return _store_openvas_report(scan_id, user.id, data, "openvas_report_received")
-
-
-def _openvas_xml_bytes(xml):
-    if not isinstance(xml, str):
-        raise HTTPException(502, "Greenbone не вернул XML.")
-    data = xml.encode("utf-8")
-    if len(data) > MAX_OPENVAS_REPORT_BYTES:
-        raise HTTPException(413, "Ответ Greenbone превышает предел в 5 МиБ.")
-    return data
-
-
-def _parse_openvas(data: bytes):
-    try:
-        findings = parse_openvas_report(data)
-    except InvalidOpenvasReport as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-
-    return findings
-
-
-def _store_openvas_report(scan_id: str, user_id: str, data: bytes, action: str) -> dict[str, int]:
-    findings = _parse_openvas(data)
-    with SessionLocal.begin() as db:
-        require_scan_results(db, scan_id, user_id, lock=True)
-        result = add_openvas_report(db, scan_id, findings, data)
-        record_audit(db, action, user_id, scan_id=scan_id)
-        return result
-
-
 @app.get("/api/scans/{scan_id}/report")
-def download_report(
-    scan_id: str, topic_finding_id: str | None = None, user: User = Depends(require_user),
-):
-    """Формирует PDF из результатов задания владельца."""
-    with SessionLocal() as db:
-        require_scan_results(db, scan_id, user.id)
+async def download_report(scan_id: str):
+    """
+    Генерация и скачивание PDF-отчёта по скану.
+    Если файл ещё не создан, он будет сгенерирован.
+    """
+    db = SessionLocal()
     try:
-        report = build_scan_report(scan_id, topic_finding_id)
-    except LookupError as error:
-        raise HTTPException(status_code=404, detail="Scan not found") from error
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+    finally:
+        db.close()
 
-    with SessionLocal.begin() as db:
-        record_audit(db, "report_downloaded", user.id, scan_id=scan_id)
+    report_path = os.path.join("reports", f"report_{scan_id}.pdf")
+    if not os.path.exists(report_path):
+        report_path = build_scan_report(scan_id)
 
-    return Response(
-        report,
+    if not os.path.exists(report_path):
+        raise HTTPException(status_code=500, detail="Report generation failed")
+
+    return FileResponse(
+        report_path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="report_{scan_id}.pdf"'},
+        filename=f"report_{scan_id}.pdf",
     )
