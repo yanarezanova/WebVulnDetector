@@ -5,9 +5,14 @@ services:
     environment:
       POSTGRES_DB: webvuln
       POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD: "${WEBVULN_DB_PASSWORD:?Set WEBVULN_DB_PASSWORD in the project environment}"
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "admin", "-d", "webvuln"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
@@ -19,12 +24,19 @@ services:
     expose:
       - "8000"
     environment:
-      DATABASE_URL: postgresql://admin:admin123@postgres:5432/webvuln
+      WEBVULN_DB_HOST: postgres
+      WEBVULN_DB_PASSWORD: "${WEBVULN_DB_PASSWORD:?Set WEBVULN_DB_PASSWORD in the project environment}"
       ENVIRONMENT: production
+      PYTHONDONTWRITEBYTECODE: "1"
+    networks:
+      - frontend
+      - data
+      - analysis
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     volumes:
-      - ./backend:/app
+      - ./backend:/app:ro
       - reports:/app/reports
       - uploads:/app/uploads
       - webvuln_logs:/app/logs
@@ -52,6 +64,8 @@ services:
       ]
     expose:
       - "8080"
+    networks:
+      - analysis
     depends_on:
       - backend
 
@@ -59,25 +73,21 @@ services:
     image: nginx:alpine
     container_name: webvuln_nginx
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
+    networks:
+      - frontend
     depends_on:
       - backend
-      - zap
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./frontend:/usr/share/nginx/html:ro
-      - webvuln_logs:/var/log/nginx
 
-  wazuh-agent:
-    image: wazuh/wazuh-agent:4.14.1
-    container_name: wazuh-agent
-    restart: unless-stopped
-    environment:
-      WAZUH_MANAGER: "217.114.8.127"
-      WAZUH_AGENT_NAME: "WebVulnDetector"
-    volumes:
-      - ./wazuh/ossec.conf:/var/ossec/etc/ossec.conf:ro
-      - webvuln_logs:/var/log/WebVulnDetector:ro
+networks:
+  frontend:
+  data:
+    internal: true
+  analysis:
+    internal: true
 
 volumes:
   postgres_data:

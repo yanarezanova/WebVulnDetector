@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Вход и регистрация — WebVulnDetector</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="account.js" defer></script>
+</head>
+<body class="auth-page">
+<header class="masthead">
+    <div class="shell brand">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+        <h1>WebVulnDetector</h1>
+    </div>
+</header>
+
+<main class="shell auth-shell">
+    <section class="card" aria-labelledby="accountHeading">
+        <div class="card-body stack">
+            <div class="auth-switch" role="group" aria-label="Действие с учётной записью">
+                <button class="btn" type="button" id="loginMode" aria-pressed="true">Вход</button>
+                <button class="btn" type="button" id="registerMode" aria-pressed="false">Регистрация</button>
+            </div>
+            <div class="auth-intro">
+                <h2 id="accountHeading">Вход</h2>
+                <p class="muted" id="accountHelp">Войдите, чтобы открыть свою историю и запустить проверку.</p>
+            </div>
+            <form id="accountForm" class="stack">
+                <div class="field">
+                    <label for="accountUsername" id="accountUsernameLabel">Логин или email</label>
+                    <input id="accountUsername" name="username" maxlength="254" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+                </div>
+                <div class="field" id="accountEmailField" hidden>
+                    <label for="accountEmail">Email</label>
+                    <input id="accountEmail" name="email" type="email" maxlength="254" autocomplete="email" disabled>
+                </div>
+                <div class="field">
+                    <label for="accountPassword">Пароль</label>
+                    <input id="accountPassword" type="password" maxlength="128" autocomplete="current-password" aria-describedby="passwordHelp" required>
+                    <small id="passwordHelp" hidden>От 12 символов.</small>
+                </div>
+                <button class="btn btn-primary" type="submit" id="accountSubmit">Войти</button>
+                <p class="tool-message" id="accountMessage" role="status"></p>
+            </form>
+        </div>
+    </section>
+</main>
+</body>
+</html>

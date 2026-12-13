@@ -1,0 +1,12 @@
+.env
+.env.*
+venv
+.venv
+**/__pycache__
+**/*.py[cod]
+uploads
+reports
+logs
+.DS_Store
+
+semgrep_rules/local/

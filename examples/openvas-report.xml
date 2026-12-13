@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<report id="10000000-0000-4000-8000-000000000001" extension="xml">
+  <report id="10000000-0000-4000-8000-000000000001">
+    <results start="1" max="-1">
+      <result id="10000000-0000-4000-8000-000000000002">
+        <name>Example service configuration finding</name>
+        <host>192.0.2.10</host>
+        <port>443/tcp</port>
+        <nvt oid="1.3.6.1.4.1.32473.1">
+          <name>Example service configuration finding</name>
+          <tags>solution_type=Mitigation|solution=Review the service configuration and follow the vendor's current guidance.</tags>
+        </nvt>
+        <severity>5.3</severity>
+        <description>Synthetic report entry for checking the WebVulnDetector importer.</description>
+      </result>
+      <result id="10000000-0000-4000-8000-000000000003">
+        <name>Example inventory entry</name>
+        <host>192.0.2.10</host>
+        <port>general/tcp</port>
+        <nvt oid="1.3.6.1.4.1.32473.2">
+          <name>Example inventory entry</name>
+        </nvt>
+        <severity>0.0</severity>
+        <description>Synthetic informational result.</description>
+      </result>
+    </results>
+  </report>
+</report>

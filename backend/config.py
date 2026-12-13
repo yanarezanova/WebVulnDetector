@@ -1,13 +1,23 @@
 """Configuration module"""
 import os
+
+from sqlalchemy.engine import URL
 from dotenv import load_dotenv
 
 # Загружаем переменные из backend/.env
 BASE_DIR = os.path.dirname(__file__)
 ENV_PATH = os.path.join(BASE_DIR, ".env")
-load_dotenv(ENV_PATH)
+if os.getenv("ENVIRONMENT") != "production":
+    load_dotenv(ENV_PATH)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://admin:admin123@localhost:5432/webvuln")
+DATABASE_URL = os.getenv("DATABASE_URL") or URL.create(
+    "postgresql",
+    username="admin",
+    password=os.getenv("WEBVULN_DB_PASSWORD"),
+    host=os.getenv("WEBVULN_DB_HOST", "localhost"),
+    port=5432,
+    database="webvuln",
+)
 WAZUH_MANAGER = os.getenv("WAZUH_MANAGER", "localhost")
 WAZUH_PORT = int(os.getenv("WAZUH_PORT", 1514))
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")

@@ -1,9 +1,14 @@
-import os
+from io import BytesIO
+from functools import lru_cache
+from pathlib import Path
+from xml.sax.saxutils import escape
 from datetime import datetime
 from typing import Dict, List
 
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib import colors
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
     SimpleDocTemplate,
@@ -13,8 +18,13 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from sqlalchemy.orm import selectinload
+
 from database import SessionLocal
-from models import Scan, Vulnerability
+from models import Scan, ScanStatus, Vulnerability
+from services.finding_review import effective_category, label_map
+from services.openvas_report_import import OPENVAS_REPORT_ORIGIN
+from services.topic_suggestion import compare_bandit_topics
 
 
 SEVERITY_ORDER = {
@@ -31,7 +41,6 @@ def _severity_key(v: Vulnerability) -> int:
 
 
 def _build_summary(vulns: List[Vulnerability]) -> Dict[str, int]:
-    summary = {"Critical": 0, "High": 0, "Medium": 2, "Low": 0, "Info": 0}
     summary = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
     for v in vulns:
         sev = (v.severity or "").title()
@@ -42,36 +51,57 @@ def _build_summary(vulns: List[Vulnerability]) -> Dict[str, int]:
     return summary
 
 
-def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
+@lru_cache(maxsize=1)
+def _report_font() -> str:
+    for path in (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    ):
+        if path.is_file():
+            pdfmetrics.registerFont(TTFont("ReportText", str(path)))
+            return "ReportText"
+    return "Helvetica"
+
+
+def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> bytes:
     """
-    Генерирует PDF-отчёт по скану и возвращает путь к файлу.
+    Формирует PDF из результатов сканирования.
     Структура:
       1. Титульный блок (проект, scan_id, даты).
       2. Сводка по severity.
       3. Таблица уязвимостей.
       4. Короткий recommendations-блок.
     """
-    os.makedirs(output_dir, exist_ok=True)
-    output_path = os.path.join(output_dir, f"report_{scan_id}.pdf")
+    output = BytesIO()
 
     db = SessionLocal()
     try:
         scan: Scan = db.query(Scan).filter(Scan.id == scan_id).first()
         if not scan:
-            raise ValueError(f"Scan {scan_id} not found")
+            raise LookupError(f"Scan {scan_id} not found")
 
         vulns: List[Vulnerability] = (
             db.query(Vulnerability)
+            .options(selectinload(Vulnerability.zap_detail))
             .filter(Vulnerability.scan_id == scan_id)
             .order_by(Vulnerability.created_at.asc())
             .all()
         )
 
+        topic_finding = None
+        if topic_finding_id is not None:
+            topic_finding = next(
+                (v for v in vulns if v.id == topic_finding_id and v.source == "SAST"), None,
+            )
+            if topic_finding is None:
+                raise LookupError("Bandit finding not found")
+
+        labels = label_map(db, scan.owner_user_id) if scan.owner_user_id else {}
         summary = _build_summary(vulns)
 
         # Альбомная ориентация страницы
         doc = SimpleDocTemplate(
-            output_path,
+            output,
             pagesize=landscape(A4),
             leftMargin=40,
             rightMargin=40,
@@ -79,6 +109,7 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
             bottomMargin=40,
         )
         styles = getSampleStyleSheet()
+        styles["Normal"].fontName = _report_font()
 
         # Компактный стиль текста для ячеек таблицы
         table_style_text = ParagraphStyle(
@@ -104,7 +135,12 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
             f"Generated at: {datetime.utcnow().isoformat()}",
         ]
         for line in info_lines:
-            story.append(Paragraph(line, styles["Normal"]))
+            story.append(Paragraph(escape(line), styles["Normal"]))
+        if scan.status == ScanStatus.PARTIAL:
+            story.append(Paragraph(
+                "Partial results. One or more checks could not be completed.",
+                styles["Normal"],
+            ))
         story.append(Spacer(1, 18))
 
         # 2. Сводка по severity
@@ -116,19 +152,19 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
 
         # 3. Таблица уязвимостей
         if vulns:
-            story.append(Paragraph("Vulnerabilities", styles["Heading2"]))
+            story.append(Paragraph("Findings", styles["Heading2"]))
             story.append(Spacer(1, 6))
 
             table_data: List[List] = [
                 [
                     "#",
-                    "Type",
+                    "Scanner finding",
+                    "Category",
                     "Severity",
-                    "File",
+                    "Location",
                     "Line",
                     "Source",
-                    "Risk",
-                    "CVSS",
+                    "Priority",
                     "CWE",
                     "Description",
                 ]
@@ -141,42 +177,74 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
                     ),
                     start=1,
             ):
-                # текст для колонок
-                type_text = (v.vuln_type or "")
-                file_text = (v.affected_file or "")[:80]
+                scanner_text = v.scanner_title or v.scanner_rule_id
+                if scanner_text:
+                    if v.scanner_rule_id and v.scanner_rule_id != scanner_text:
+                        scanner_text = f"{scanner_text} ({v.scanner_rule_id})"
+                else:
+                    scanner_text = f"Legacy: {v.vuln_type}"
+
+                category, method = effective_category(v, labels)
+                category_text = category or ""
+                if method == "disabled":
+                    category_text = "Classification disabled"
+                elif method == "review_required":
+                    category_text = "Review required"
+                elif method == "bandit_rule":
+                    category_text += " (Bandit rule)"
+                elif method == "zap_rule":
+                    category_text += " (ZAP rule)"
+                elif method == "scanner_cwe":
+                    category_text += " (scanner CWE)"
+                elif method == "human_label":
+                    category_text += " (manual label)"
+                elif method == "keywords":
+                    category_text += " (keywords)"
+
+                is_openvas = v.imported_from == OPENVAS_REPORT_ORIGIN
+                file_text = (v.affected_file or "")[:500 if is_openvas else 80]
+                location_text = escape(file_text)
+                if v.zap_detail:
+                    if v.zap_detail.http_method:
+                        location_text += "<br/>" + escape(v.zap_detail.http_method)
+                    if v.zap_detail.parameter:
+                        location_text += "<br/>Параметр — " + escape(v.zap_detail.parameter)
                 desc_text = (v.description or "").replace("\n", " ")[:300]
-
-                # заворачиваем длинные поля в Paragraph, чтобы они не вылезали из ячеек
-                type_par = Paragraph(type_text, table_style_text)
-                file_par = Paragraph(file_text, table_style_text)
-                desc_par = Paragraph(desc_text, table_style_text)
-
+                scanner_label = escape(scanner_text)
+                source_label = "ZAP file" if v.imported_from == "zap_report" else v.source or ""
+                severity_text = v.severity or ""
+                if is_openvas:
+                    source_label = "OpenVAS"
+                    if v.scanner_result_id:
+                        scanner_label += "<br/>ID: " + escape(v.scanner_result_id)
+                    if v.scanner_severity_score is not None:
+                        severity_text += f" ({v.scanner_severity_score:g})"
                 row = [
-                    str(idx),  # #
-                    type_par,  # Type (с переносами)
-                    v.severity or "",  # Severity
-                    file_par,  # File
+                    str(idx),
+                    Paragraph(scanner_label, table_style_text),
+                    Paragraph(escape(category_text), table_style_text),
+                    Paragraph(escape(severity_text), table_style_text),
+                    Paragraph(location_text, table_style_text),
                     str(v.line_number) if v.line_number is not None else "",
-                    v.source or "",
+                    Paragraph(escape(source_label), table_style_text),
                     f"{v.risk_score:.1f}" if v.risk_score is not None else "",
-                    f"{v.cvss_score:.1f}" if v.cvss_score is not None else "",
                     v.cwe_id or "",
-                    desc_par,  # Description
+                    Paragraph(escape(desc_text), table_style_text),
                 ]
                 table_data.append(row)
 
             # Подбираем ширины колонок под landscape A4
             col_widths = [
                 25,   # #
-                70,   # Type
+                105,  # Scanner finding
+                85,   # Category
                 55,   # Severity
-                130,  # File
+                105,  # File
                 30,   # Line
-                50,   # Source
-                40,   # Risk
-                40,   # CVSS
+                40,   # Source
+                45,   # Priority
                 55,   # CWE
-                220,  # Description
+                199,  # Description
             ]
 
             table = Table(table_data, colWidths=col_widths, repeatRows=1)
@@ -195,9 +263,30 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
                 )
             )
             story.append(table)
+            story.append(Spacer(1, 8))
+            story.append(Paragraph("Priority is an internal score for sorting findings.", styles["Normal"]))
             story.append(Spacer(1, 18))
         else:
-            story.append(Paragraph("No vulnerabilities found.", styles["Normal"]))
+            story.append(Paragraph("No findings were recorded for this report.", styles["Normal"]))
+            story.append(Spacer(1, 18))
+
+        if topic_finding is not None:
+            story.append(Paragraph("Experimental topic suggestions", styles["Heading2"]))
+            location = f"{topic_finding.affected_file or ''}:{topic_finding.line_number or ''}"
+            label = f"{topic_finding.scanner_rule_id or 'Bandit'} | {location}"
+            story.append(Paragraph(escape(label), styles["Normal"]))
+            results = compare_bandit_topics(topic_finding.description or "")
+            for model, name in (("minilm", "MiniLM"), ("tfidf", "TF-IDF")):
+                result = results[model]
+                if result["decision"] == "unavailable":
+                    message = f"{name}: Unavailable"
+                else:
+                    topic = result["suggested_topic"] or "—"
+                    status = "Suggestion" if result["decision"] == "suggest" else "Manual review"
+                    score = result["cosine_similarity"]
+                    threshold = result["review_threshold"]
+                    message = f"{name}: {status} | {topic} | Cosine similarity {score:.4f} | Threshold {threshold:.4f}"
+                story.append(Paragraph(escape(message), styles["Normal"]))
             story.append(Spacer(1, 18))
 
         # 4. Recommendations (очень простой блок на основе summary)
@@ -205,8 +294,7 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
         if summary["High"] or summary["Critical"]:
             story.append(
                 Paragraph(
-                    "Prioritize remediation of High and Critical issues, "
-                    "especially SQL Injection and RCE findings.",
+                    "Review High and Critical findings first and verify the context of each finding.",
                     styles["Normal"],
                 )
             )
@@ -220,13 +308,13 @@ def build_scan_report(scan_id: str, output_dir: str = "reports") -> str:
         else:
             story.append(
                 Paragraph(
-                    "No issues detected. Keep security controls and dependency updates in place.",
+                    "Confirm which checks ran before drawing conclusions about the project.",
                     styles["Normal"],
                 )
             )
 
         doc.build(story)
-        return output_path
+        return output.getvalue()
 
     finally:
         db.close()

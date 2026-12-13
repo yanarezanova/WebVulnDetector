@@ -1,0 +1,31 @@
+{
+  "site": [
+    {
+      "@name": "https://example.invalid",
+      "alerts": [
+        {
+          "pluginid": "10038",
+          "alertRef": "10038-1",
+          "alert": "Content Security Policy Header Not Set",
+          "riskcode": "2",
+          "cweid": "693",
+          "desc": "<p>The response does not define a Content Security Policy.</p>",
+          "instances": [
+            {"uri": "https://example.invalid/demo/"}
+          ]
+        },
+        {
+          "pluginid": "10011",
+          "alertRef": "10011",
+          "alert": "Cookie Without Secure Flag",
+          "riskcode": "1",
+          "cweid": "614",
+          "desc": "<p>A cookie was recorded without its Secure attribute.</p>",
+          "instances": [
+            {"uri": "https://example.invalid/demo/session"}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -49,3 +49,7 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+/backend/model_data/minilm-weights/
+
+/backend/semgrep_rules/local/

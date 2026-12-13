@@ -1,0 +1,42 @@
+rules:
+  - id: django-mark-safe
+    languages: [python]
+    severity: WARNING
+    message: Django mark_safe отключает экранирование. Убедитесь, что в HTML попадают только доверенные или очищенные данные.
+    metadata:
+      cwe: CWE-79
+    patterns:
+      - pattern: django.utils.safestring.mark_safe($HTML)
+      - pattern-not: django.utils.safestring.mark_safe("...")
+
+  - id: django-debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: Режим отладки Django может раскрывать сведения о работе приложения. Отключите его в конфигурации развёртывания.
+    metadata:
+      cwe: CWE-489
+    paths:
+      include:
+        - "**/settings.py"
+        - "**/settings/*.py"
+    pattern: DEBUG = True
+
+  - id: flask-debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: Режим отладки сервера Flask должен быть отключён в конфигурации развёртывания.
+    metadata:
+      cwe: CWE-489
+    patterns:
+      - pattern-inside: |
+          $APP = flask.Flask(...)
+          ...
+      - pattern: $APP.run(..., debug=True, ...)
+
+  - id: flask-dynamic-template
+    languages: [python]
+    severity: WARNING
+    message: Передавайте данные отдельно от текста шаблона Flask, используя параметры шаблона.
+    metadata:
+      cwe: CWE-1336
+    pattern: flask.render_template_string(f"...", ...)

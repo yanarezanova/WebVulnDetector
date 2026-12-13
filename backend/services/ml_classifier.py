@@ -1,8 +1,9 @@
 # backend/services/ml_classifier.py
 
-from typing import List, Tuple
+from typing import List
 from sqlalchemy.orm import Session
 from models import Vulnerability
+from services.openvas_report_import import OPENVAS_REPORT_ORIGIN
 
 # Базовые keywords по типам уязвимостей (можно расширять)
 CATEGORY_KEYWORDS = {
@@ -46,31 +47,92 @@ CATEGORY_KEYWORDS = {
     ],
 }
 
-CATEGORY_TO_CWE = {
-    "SQL Injection": "CWE-89",        # SQL Injection [web:43][web:41]
-    "XSS": "CWE-79",                  # Cross-Site Scripting [web:43][web:41]
-    "CSRF": "CWE-352",                # Cross-Site Request Forgery [web:27][web:41]
-    "Path Traversal": "CWE-22",       # Path Traversal / Directory Traversal [web:45][web:53]
-    "RCE": "CWE-94",                  # Code Injection / Remote Code Execution (обобщённо) [web:42][web:41]
-    "IDOR": "CWE-639",                # Insecure Direct Object Reference [web:44][web:50]
-    "Auth/Access Control": "CWE-284", # Improper Access Control (общая категория) [web:42][web:49]
-    "Information Disclosure": "CWE-200",  # Exposure of Sensitive Information [web:42][web:49]
+# Уточнения для правил Bandit из пилотной выборки. Категория описывает
+# предмет предупреждения, а исходный CWE остаётся в отдельном поле.
+BANDIT_RULE_CATEGORIES = {
+    "B101": "Use of assert",
+    "B104": "Network binding configuration",
+    "B105": "Possible hardcoded credential",
+    "B106": "Possible hardcoded credential",
+    "B107": "Possible hardcoded credential",
+    "B108": "Temporary path in source",
+    "B110": "Exception handling",
+    "B112": "Exception handling",
+    "B113": "Network request without timeout",
+    "B306": "Temporary file creation",
+    "B308": "HTML escaping bypass",
+    "B311": "Non-cryptographic random generator",
+    "B314": "XML parsing",
+    "B318": "XML parsing",
+    "B319": "XML parsing",
+    "B320": "XML parsing",
+    "B404": "Process module import",
+    "B405": "XML library import",
+    "B406": "XML library import",
+    "B407": "XML library import",
+    "B408": "XML library import",
+    "B409": "XML library import",
+    "B410": "XML library import",
+    "B411": "XML parsing",
+    "B603": "External process arguments",
+    "B613": "Bidirectional control characters",
+    "B701": "Template autoescaping",
+    "B703": "HTML escaping bypass",
 }
 
-DEFAULT_CATEGORY = "Other"
+# Опубликованные идентификаторы пассивных предупреждений ZAP.
+ZAP_RULE_CATEGORIES = {
+    "3": "Session token in URL",
+    "10010": "Cookie protection",
+    "10017": "External script dependency",
+    "10011": "Cookie protection",
+    "10015": "Response cache policy",
+    "10054-1": "Cookie protection",
+    "10055": "Content Security Policy",
+    "10020-1": "Protective HTTP headers",
+    "10021": "Protective HTTP headers",
+    "10035-1": "Protective HTTP headers",
+    "10038-1": "Protective HTTP headers",
+    "10023": "Technical information disclosure",
+    "10036-2": "Technical information disclosure",
+    "10037": "Technical information disclosure",
+    "10098": "Cross-origin resource sharing",
+    "10109": "Application characteristics",
+}
+
+SCANNER_RULES = {
+    "SAST": ("bandit_rule", BANDIT_RULE_CATEGORIES),
+    "DAST": ("zap_rule", ZAP_RULE_CATEGORIES),
+}
+
+CWE_CATEGORIES = {
+    "CWE-22": "Path Traversal",
+    "CWE-78": "OS Command Injection",
+    "CWE-79": "XSS",
+    "CWE-89": "SQL Injection",
+    "CWE-94": "Code Injection",
+    "CWE-200": "Information Disclosure",
+    "CWE-284": "Auth/Access Control",
+    "CWE-327": "Weak Cryptography",
+    "CWE-352": "CSRF",
+    "CWE-502": "Unsafe Deserialization",
+    "CWE-639": "IDOR",
+    "CWE-693": "Protection Mechanism Failure",
+    "CWE-1021": "Clickjacking Protection",
+}
 
 
 def _text_from_vuln(v: Vulnerability) -> str:
     """Формируем текст для анализа (тип + описание)."""
     parts: List[str] = []
-    if v.vuln_type:
-        parts.append(str(v.vuln_type))
+    if v.scanner_title:
+        parts.append(v.scanner_title)
     if v.description:
         parts.append(str(v.description))
     return " ".join(parts).lower()
 
 
-def _classify_category(v: Vulnerability) -> str:
+def _classify_category(v: Vulnerability) -> str | None:
     """Эвристический классификатор по keywords."""
     text = _text_from_vuln(v)
 
@@ -80,13 +142,13 @@ def _classify_category(v: Vulnerability) -> str:
             if kw in text:
                 return category
 
-    return DEFAULT_CATEGORY
+    return None
 
 
 def _severity_to_numeric(severity: str) -> float:
     """
     Перевод текстовой severity в числовой вес.
-    Используется и для risk_score, и для базового CVSS.
+    Используется для внутреннего приоритета.
     """
     if not severity:
         return 0.0
@@ -122,41 +184,39 @@ def _compute_risk_score(v: Vulnerability) -> float:
     elif source == "ML":
         base *= 0.9
 
-    confidence = v.confidence_score or 1.0
+    confidence = v.confidence_score if v.confidence_score is not None else 1.0
     risk = base * confidence
 
     # Ограничим сверху 10.0
     return min(risk, 10.0)
 
 
-def _ensure_cvss_score(v: Vulnerability) -> float:
-    """
-    Если cvss_score пустой, устанавливаем базовое значение
-    по severity (по диапазонам CVSS v3.x).
-    """
-    if v.cvss_score is not None:
-        return v.cvss_score
+def summarize_finding(v: Vulnerability, *, classify_findings: bool = True) -> None:
+    """Добавляет категорию по справочнику и внутренний приоритет."""
+    # Старые записи могли содержать уже изменённый тип и вывод CWE.
+    if not classify_findings:
+        if not v.classification_method:
+            v.classification_method = "disabled"
+    elif v.scanner_title or v.scanner_rule_id:
+        rule_method, rules = SCANNER_RULES.get(v.source, (None, {}))
+        rule_id = v.scanner_rule_id
+        rule_category = rules.get(rule_id)
+        if rule_category is None and rule_method == "zap_rule" and rule_id:
+            # ZAP alert references can add a subtype to the plugin ID.
+            rule_category = rules.get(rule_id.partition("-")[0])
+        if rule_category:
+            v.category, method = rule_category, rule_method
+        elif v.cwe_id:
+            v.category, method = CWE_CATEGORIES.get(v.cwe_id), "scanner_cwe"
+        else:
+            v.category, method = _classify_category(v), "keywords"
+        v.classification_method = method if v.category else "review_required"
 
-    sev_num = _severity_to_numeric(v.severity)
-    if sev_num >= 9.0:      # Critical
-        return 9.5
-    if sev_num >= 7.0:      # High
-        return 8.0
-    if sev_num >= 4.0:      # Medium
-        return 5.5
-    if sev_num > 0.0:       # Low
-        return 2.5
-    return 0.0
+    v.risk_score = _compute_risk_score(v)
 
 
-def enrich_vulnerabilities_with_ml(db: Session, scan_id: str) -> int:
-    """
-    Обогащает уязвимости конкретного скана:
-    - добавляет категорию к vuln_type (не теряя исходный test_id/alert),
-    - считает/обновляет risk_score,
-    - при необходимости заполняет cvss_score.
-    Возвращает количество обновлённых записей.
-    """
+def enrich_vulnerabilities_with_ml(db: Session, scan_id: str, *, classify_findings: bool = True) -> int:
+    """Сохраняет категорию и оценки отдельно от сообщения анализатора."""
     vulns: List[Vulnerability] = (
         db.query(Vulnerability)
         .filter(Vulnerability.scan_id == scan_id)
@@ -166,23 +226,9 @@ def enrich_vulnerabilities_with_ml(db: Session, scan_id: str) -> int:
 
     updated = 0
     for v in vulns:
-        category = _classify_category(v)
-
-        # Не теряем исходный тип: "B104 -> SQL Injection"
-        original_type = v.vuln_type or "VULN"
-        if category != DEFAULT_CATEGORY and category not in original_type:
-            v.vuln_type = f"{original_type} -> {category}"
-
-        if not v.cwe_id:
-            cwe = CATEGORY_TO_CWE.get(category)
-            if cwe:
-                v.cwe_id = cwe
-        # CVSS
-        v.cvss_score = _ensure_cvss_score(v)
-
-        # Risk score
-        v.risk_score = _compute_risk_score(v)
-
+        if v.imported_from == OPENVAS_REPORT_ORIGIN:
+            continue
+        summarize_finding(v, classify_findings=classify_findings)
         updated += 1
 
     db.commit()

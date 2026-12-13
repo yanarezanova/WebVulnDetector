@@ -15,3 +15,6 @@ reportlab
 
 
 
+
+onnxruntime==1.32.0
+tokenizers==0.23.3

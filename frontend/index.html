@@ -1,145 +1,273 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="ru">
 <head>
-    <meta charset="UTF-8">
-    <title>WebVulnDetector</title>
+    <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-
-    <!-- Bootstrap 5 CSS -->
-    <link
-        href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
-        rel="stylesheet"
-        crossorigin="anonymous"
-    >
-
-    <style>
-        body {
-            padding-top: 20px;
-            padding-bottom: 40px;
-        }
-        .severity-badge-High { background-color: #dc3545; }      /* красный */
-        .severity-badge-Critical { background-color: #6f00ff; }  /* фиолетовый */
-        .severity-badge-Medium { background-color: #fd7e14; }    /* оранжевый */
-        .severity-badge-Low { background-color: #198754; }       /* зелёный */
-        .severity-badge-Info { background-color: #6c757d; }      /* серый */
-    </style>
+    <title>WebVulnDetector</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="script.js" defer></script>
 </head>
 <body>
-<div class="container">
-    <h1 class="mb-4">WebVulnDetector</h1>
-
-    <!-- Форма загрузки -->
-    <div class="card mb-4">
-        <div class="card-header">Новый скан</div>
-        <div class="card-body">
-            <form id="scanForm">
-                <div class="mb-3">
-                    <label for="projectName" class="form-label">Project name</label>
-                    <input type="text" class="form-control" id="projectName" name="project_name" required>
-                </div>
-
-                <div class="mb-3">
-                    <label for="codeFile" class="form-label">Код (.zip или .py)</label>
-                    <input type="file" class="form-control" id="codeFile" name="code_file" required>
-                </div>
-
-                <div class="mb-3 form-check form-check-inline">
-                    <input class="form-check-input" type="checkbox" id="chkSast" checked>
-                    <label class="form-check-label" for="chkSast">SAST</label>
-                </div>
-                <div class="mb-3 form-check form-check-inline">
-                    <input class="form-check-input" type="checkbox" id="chkDast" checked>
-                    <label class="form-check-label" for="chkDast">DAST</label>
-                </div>
-                <div class="mb-3 form-check form-check-inline">
-                    <input class="form-check-input" type="checkbox" id="chkMl" checked>
-                    <label class="form-check-label" for="chkMl">ML</label>
-                </div>
-
-                <div class="mb-3">
-                    <label for="targetUrl" class="form-label">Target URL (для DAST)</label>
-                    <input type="url" class="form-control" id="targetUrl" placeholder="http://testphp.vulnweb.com">
-                </div>
-
-                <button type="submit" class="btn btn-primary" id="startBtn">Start scan</button>
-            </form>
+<header class="masthead">
+    <div class="shell brand">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+        <div>
+            <h1>WebVulnDetector</h1>
+            <p>Проверка Python-проектов и сводные отчёты</p>
         </div>
     </div>
+</header>
 
-    <!-- Статус и прогресс -->
-    <div class="card mb-4" id="statusCard" style="display:none;">
-        <div class="card-header">Статус скана</div>
+<p class="shell dashboard muted" id="dashboardMessage" role="status">Проверяем вход…</p>
+<main class="shell dashboard" id="dashboard" hidden>
+    <section class="card" aria-labelledby="accountHeading">
+        <div class="card-header split">
+            <h2 id="accountHeading">Учётная запись</h2>
+            <div class="account-actions" id="accountActions" hidden>
+                <span id="accountIdentity"></span>
+                <button class="btn btn-outline-secondary" type="button" id="openAdmin" aria-expanded="false" aria-controls="adminPanel" hidden>Администрирование</button>
+                <button class="btn btn-outline-secondary" type="button" id="signOut">Выйти</button>
+            </div>
+        </div>
         <div class="card-body">
-            <p><strong>Scan ID:</strong> <span id="scanIdText"></span></p>
-            <p><strong>Status:</strong> <span id="scanStatusText"></span></p>
+            <p class="muted" id="accountEmail" hidden></p>
+            <details class="account-email" id="addEmailPanel" hidden>
+                <summary>Добавить email</summary>
+                <form id="addEmailForm" class="account-form">
+                    <div class="field">
+                        <label for="contactEmail">Email</label>
+                        <input id="contactEmail" type="email" maxlength="254" autocomplete="email" required>
+                    </div>
+                    <div class="field">
+                        <label for="contactPassword">Текущий пароль</label>
+                        <input id="contactPassword" type="password" maxlength="128" autocomplete="current-password" required>
+                    </div>
+                    <button class="btn btn-primary" type="submit">Сохранить email</button>
+                </form>
+            </details>
+            <p class="tool-message" id="accountMessage" role="status"></p>
+            <button type="button" class="btn btn-outline-primary" id="claimHistory" hidden>Перенести проверки из этой сессии</button>
+        </div>
+    </section>
 
-            <div class="progress mb-2">
+    <section class="card" id="adminPanel" aria-labelledby="adminHeading" hidden>
+        <div class="card-header split">
+            <h2 id="adminHeading">Администрирование</h2>
+            <button type="button" class="btn btn-outline-secondary" id="reloadAdmin">Обновить</button>
+        </div>
+        <div class="card-body stack">
+            <p id="adminMessage" class="tool-message" role="status"></p>
+            <section class="stack" aria-labelledby="usersHeading">
+                <h3 id="usersHeading">Пользователи</h3>
+                <div class="table-responsive">
+                    <table>
+                        <thead><tr><th>Логин</th><th>Email</th><th>Роль</th><th>Состояние</th><th>Создан</th><th>Действие</th></tr></thead>
+                        <tbody id="adminUsers"></tbody>
+                    </table>
+                </div>
+                <div class="account-actions">
+                    <button class="btn btn-outline-secondary" type="button" id="adminPrevious">Назад</button>
+                    <span id="adminPage"></span>
+                    <button class="btn btn-outline-secondary" type="button" id="adminNext">Далее</button>
+                </div>
+            </section>
+            <p class="muted" id="adminScanCounts"></p>
+            <section class="stack" aria-labelledby="auditHeading">
+                <h3 id="auditHeading">Последние события</h3>
+                <div class="table-responsive">
+                    <table>
+                        <thead><tr><th>Время</th><th>Операция</th><th>Кто</th><th>Объект</th><th>Результат</th></tr></thead>
+                        <tbody id="adminAudit"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </section>
+
+    <div class="workspace">
+        <section class="card" aria-labelledby="scanHeading">
+            <div class="card-header"><h2 id="scanHeading">Новая проверка</h2></div>
+            <div class="card-body">
+                <form id="scanForm" class="stack">
+                    <div class="field">
+                        <label for="projectName">Название проекта</label>
+                        <input type="text" id="projectName" name="project_name" maxlength="255" required>
+                    </div>
+                    <div class="check-grid" aria-label="Виды проверки">
+                        <fieldset class="check-tile">
+                            <legend>Код</legend>
+                            <label class="check"><input type="checkbox" id="chkSast" checked> Bandit</label>
+                            <label class="check"><input type="checkbox" id="chkSemgrep"> Semgrep</label>
+                            <div class="field">
+                                <label for="codeFile">Файл проекта</label>
+                                <input type="file" id="codeFile" name="code_file" accept=".zip,.py" required aria-describedby="codeFileHelp">
+                                <small id="codeFileHelp">ZIP или .py до 10 МиБ</small>
+                            </div>
+                            <label class="check"><input type="checkbox" id="chkMl" checked> Категории по справочнику</label>
+                        </fieldset>
+                        <fieldset class="check-tile">
+                            <legend>Веб-приложение</legend>
+                            <label class="check"><input type="checkbox" id="chkDast"> ZAP</label>
+                            <div class="field">
+                                <label for="targetUrl">Адрес запущенного приложения</label>
+                                <input type="url" id="targetUrl" placeholder="http://…" disabled>
+                            </div>
+                        </fieldset>
+                        <fieldset class="check-tile">
+                            <legend>Окружение</legend>
+                            <p class="tool-availability"><strong>OpenVAS</strong><span>Локальный Greenbone</span></p>
+                            <a class="btn btn-outline-primary btn-sm local-tool-link" href="https://localhost/"
+                               target="_blank" rel="noopener noreferrer">Открыть панель OpenVAS</a>
+                            <p class="tool-message">Готовый XML можно дополнительно приложить к завершённому заданию.</p>
+                        </fieldset>
+                    </div>
+                    <p id="scanFormMessage" class="tool-message" role="status"></p>
+                    <button type="submit" class="btn btn-primary start-button" id="startBtn" disabled>Запустить проверку</button>
+                </form>
+            </div>
+        </section>
+
+        <section class="card history-card" aria-labelledby="historyHeading">
+            <div class="card-header split">
+                <h2 id="historyHeading">История заданий</h2>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="refreshScanHistory">Обновить</button>
+            </div>
+            <div class="card-body">
+                <section id="reviewNotifications" class="review-notifications" aria-labelledby="reviewNoticeHeading" hidden>
+                    <h3 id="reviewNoticeHeading">Нужна разметка</h3>
+                    <p class="muted" id="reviewNoticeSummary" role="status"></p>
+                    <ul id="reviewNoticeList" class="review-notice-list"></ul>
+                </section>
+                <p class="empty-state" id="scanHistoryMessage" role="status">Загружаем список заданий…</p>
+                <div class="table-responsive history-table" id="scanHistoryTable" hidden>
+                    <table>
+                        <thead>
+                        <tr><th scope="col">Проект</th><th scope="col">Состояние</th><th scope="col">Создано</th>
+                            <th scope="col"><span class="sr-only">Действие</span></th></tr>
+                        </thead>
+                        <tbody id="scanHistoryRows"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <section class="card" id="statusCard" style="display:none;" aria-labelledby="statusHeading">
+        <div class="card-header split">
+            <h2 id="statusHeading">Статус задания <span id="currentProjectName"></span></h2>
+            <span id="scanStatusText" class="status-pill" role="status"></span>
+        </div>
+        <div class="card-body status-body">
+            <div class="progress" aria-label="Ход проверки">
                 <div id="scanProgress" class="progress-bar" role="progressbar"
-                     style="width: 0%;" aria-valuemin="0" aria-valuemax="100">
+                     style="width:0%" aria-valuemin="0" aria-valuemax="100"></div>
+            </div>
+            <p id="statusDetails" class="muted" role="status"></p>
+            <small class="scan-ref">ID задания <span id="scanIdText"></span></small>
+        </div>
+    </section>
+
+    <section class="card" id="summaryCard" style="display:none;" aria-labelledby="findingsHeading">
+        <div class="card-header split">
+            <h2 id="findingsHeading">Результаты проверки</h2>
+            <button class="btn btn-primary" id="downloadReportBtn" disabled>Скачать сводный PDF</button>
+        </div>
+        <div class="card-body findings-content">
+            <div class="severity-summary" aria-label="Распределение по серьёзности">
+                <div class="metric critical"><span>Критические</span><strong id="sumCritical">0</strong></div>
+                <div class="metric high"><span>Высокие</span><strong id="sumHigh">0</strong></div>
+                <div class="metric medium"><span>Средние</span><strong id="sumMedium">0</strong></div>
+                <div class="metric low"><span>Низкие</span><strong id="sumLow">0</strong></div>
+                <div class="metric info"><span>Информация</span><strong id="sumInfo">0</strong></div>
+            </div>
+            <ul id="toolResults" class="tool-results" aria-label="Результаты инструментов"></ul>
+            <details class="tool-panel" id="findingReview">
+                <summary id="reviewHeading">Разметка замечаний</summary>
+                <div class="stack review-body">
+                    <div class="card-header split review-toolbar">
+                        <p id="reviewModel" class="muted"></p>
+                        <label class="review-view"><input type="checkbox" id="reviewAll"> Показать все группы</label>
+                    </div>
+                    <p class="muted">Подтверждённая категория применяется к этому правилу в твоих проверках.</p>
+                    <p id="reviewMessage" class="tool-message" role="status" tabindex="-1"></p>
+                    <datalist id="reviewCategories"></datalist>
+                    <ul id="reviewGroups" class="finding-list" aria-label="Группы замечаний"></ul>
+                    <div id="reviewPagination" class="account-actions" hidden>
+                        <button class="btn btn-outline-secondary" type="button" id="reviewPrevious">Назад</button>
+                        <span id="reviewPage"></span>
+                        <button class="btn btn-outline-secondary" type="button" id="reviewNext">Далее</button>
+                    </div>
+                </div>
+            </details>
+            <div class="result-filters">
+                <div id="findingFilters" class="finding-filters" role="group" aria-label="Вид проверки">
+                    <button type="button" class="btn" data-area="" aria-pressed="true">Все</button>
+                    <button type="button" class="btn" data-area="code" aria-pressed="false">Код</button>
+                    <button type="button" class="btn" data-area="web" aria-pressed="false">Веб-приложение</button>
+                    <button type="button" class="btn" data-area="environment" aria-pressed="false">Окружение</button>
+                </div>
+                <div class="field report-filter" id="reportFilter" hidden>
+                    <label class="sr-only" for="scannerReport">Источник результатов</label>
+                    <select id="scannerReport"></select>
                 </div>
             </div>
-            <small id="statusDetails" class="text-muted"></small>
+            <p class="muted" id="reportFilterMessage" role="status"></p>
+            <ul class="finding-list" id="findingList" aria-label="Замечания"></ul>
+            <details class="tool-panel report-import" id="greenbonePanel">
+                <summary>Получить результаты из OpenVAS</summary>
+                <p class="tool-message">Введите логин и пароль Greenbone, чтобы увидеть последние отчёты по своим завершённым проверкам.</p>
+                <form id="greenboneForm" class="stack" autocomplete="off" method="post">
+                    <div class="result-tools">
+                        <div class="field">
+                            <label for="greenboneUser">Логин Greenbone</label>
+                            <input id="greenboneUser" maxlength="254" autocomplete="off" required>
+                        </div>
+                        <div class="field">
+                            <label for="greenbonePassword">Пароль Greenbone</label>
+                            <input type="password" id="greenbonePassword" maxlength="1024" autocomplete="off" required>
+                        </div>
+                    </div>
+                    <button class="btn btn-outline-primary" type="submit" id="greenboneList">Показать готовые отчёты</button>
+                    <div class="field" id="greenboneSelection" hidden>
+                        <label for="greenboneReport">Отчёт OpenVAS</label>
+                        <select id="greenboneReport"></select>
+                        <button class="btn btn-primary" type="button" id="greenbonePull">Получить результаты</button>
+                    </div>
+                    <p id="greenboneTaskStatus" class="tool-message" role="status" hidden></p>
+                    <div class="finding-filters" role="group" aria-label="Отслеживание задания OpenVAS">
+                        <button class="btn btn-outline-secondary" type="button" id="greenboneTasks">Показать задания Greenbone</button>
+                        <button class="btn btn-outline-secondary" type="button" id="greenboneResume" hidden>Возобновить отслеживание</button>
+                    </div>
+                    <div class="field" id="greenboneTaskSelection" hidden>
+                        <label for="greenboneTask">Задание Greenbone</label>
+                        <select id="greenboneTask"></select>
+                        <button class="btn btn-outline-primary" type="button" id="greenboneLink">Связать и отслеживать</button>
+                    </div>
+                    <p class="tool-message" id="greenboneMessage" role="status"></p>
+                </form>
+            </details>
+            <details class="tool-panel report-import">
+                <summary>Добавить внешний отчёт</summary>
+                <p class="tool-message">Если этот же проект уже проверяли в ZAP или OpenVAS, загрузите файл с результатами. Замечания добавятся к текущему заданию и в сводный PDF.</p>
+                <div class="result-tools">
+                <form class="tool-panel" data-report-endpoint="zap-report">
+                    <h3>Отчёт ZAP</h3>
+                    <label for="zapReportFile">Traditional JSON до 5 МиБ</label>
+                    <input type="file" id="zapReportFile" accept=".json,application/json" required>
+                    <button type="submit" class="btn btn-outline-primary">Добавить замечания ZAP</button>
+                    <p class="tool-message" role="status"></p>
+                </form>
+                <form class="tool-panel" data-report-endpoint="openvas-report">
+                    <h3>Отчёт OpenVAS</h3>
+                    <label for="openvasReportFile">XML Greenbone/OpenVAS до 5 МиБ</label>
+                    <input type="file" id="openvasReportFile" accept=".xml,application/xml,text/xml" required>
+                    <button type="submit" class="btn btn-outline-primary">Добавить замечания OpenVAS</button>
+                    <p class="tool-message" role="status"></p>
+                </form>
+                </div>
+            </details>
         </div>
-    </div>
-
-    <!-- Сводка -->
-    <div class="card mb-4" id="summaryCard" style="display:none;">
-        <div class="card-header d-flex justify-content-between align-items-center">
-            <span>Результаты скана</span>
-            <button class="btn btn-sm btn-outline-secondary" id="downloadReportBtn" disabled>
-                Скачать PDF отчёт
-            </button>
-        </div>
-        <div class="card-body">
-            <div class="row mb-3">
-                <div class="col">
-                    <span class="badge bg-dark">Critical: <span id="sumCritical">0</span></span>
-                </div>
-                <div class="col">
-                    <span class="badge bg-danger">High: <span id="sumHigh">0</span></span>
-                </div>
-                <div class="col">
-                    <span class="badge bg-warning text-dark">Medium: <span id="sumMedium">0</span></span>
-                </div>
-                <div class="col">
-                    <span class="badge bg-success">Low: <span id="sumLow">0</span></span>
-                </div>
-                <div class="col">
-                    <span class="badge bg-secondary">Info: <span id="sumInfo">0</span></span>
-                </div>
-            </div>
-
-            <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
-                <table class="table table-sm table-striped" id="vulnTable">
-                    <thead class="table-light">
-                    <tr>
-                        <th>#</th>
-                        <th>Type</th>
-                        <th>Severity</th>
-                        <th>File/URL</th>
-                        <th>Line</th>
-                        <th>Source</th>
-                        <th>Risk</th>
-                        <th>CVSS</th>
-                        <th>CWE</th>
-                        <th>Description</th>
-                    </tr>
-                    </thead>
-                    <tbody>
-                    <!-- сюда будут добавляться строки -->
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Bootstrap JS bundle -->
-<script
-    src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"
-    crossorigin="anonymous"
-></script>
-
-<script src="script.js"></script>
+    </section>
+</main>
 </body>
 </html>

@@ -1,20 +1,25 @@
 # backend/services/analysis_orchestrator.py
 
+from datetime import datetime
+import logging
 from pathlib import Path
 from typing import Optional
 
+from anyio import CapacityLimiter
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from database import SessionLocal
-from models import Scan
+from models import Scan, ScanStatus
 from security_sast import run_bandit_on_path, save_bandit_results
+from security_semgrep import run_semgrep_on_path, save_semgrep_results
 from security_dast import save_zap_alerts
 from services.ml_classifier import enrich_vulnerabilities_with_ml
 from services.cve_service import enrich_with_cve
+from services.project_upload import bandit_target
+from services.scan_heartbeat import ACTIVE_STATES, active_scan_ids
+from services.upload_retention import purge_finished_uploads
 from wazuh_logger import wazuh_logger
-import httpx
-from pathlib import Path
-from zipfile import ZipFile
-import os
 import httpx
 import asyncio
 import time
@@ -24,58 +29,79 @@ ZAP_API_BASE = "http://zap:8080"
 DAST_DEADLINE_SECONDS = 120      # общий дедлайн на DAST ~3 минут
 DAST_STATUS_POLL_INTERVAL = 5        # опрос статуса каждые 5 секунд
 DAST_MAX_STATUS_CHECKS = 20          # максимум 20 опросов ascan/status
+STATIC_ANALYSIS_LIMITER = CapacityLimiter(2)
+logger = logging.getLogger(__name__)
 
-def _prepare_sast_target(scan: Scan) -> Path:
-    """
-    Возвращает путь, по которому нужно запускать Bandit для этого скана.
-    - Если загружен .zip — распаковываем его в uploads/<scan_id>/ и сканируем директорию.
-    - Если загружен одиночный .py — сканируем только этот файл.
-    """
-    file_path = Path(scan.file_path)
 
-    # ZIP-проект
-    if file_path.suffix.lower() == ".zip":
-        extract_dir = Path("uploads") / scan.id
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        with ZipFile(file_path, "r") as zf:
-            zf.extractall(path=extract_dir)
-        return extract_dir
+def _scan_source(path: Path, analyze_bandit: bool, analyze_semgrep: bool) -> dict[str, list[dict]]:
+    results = {}
+    with bandit_target(path) as target_path:
+        if analyze_bandit:
+            try:
+                issues = run_bandit_on_path(target_path)
+                for issue in issues:
+                    if issue.get("filename"):
+                        filename = Path(issue["filename"])
+                        issue["filename"] = (
+                            str(filename.relative_to(target_path)) if target_path.is_dir() else filename.name
+                        )
+                results["bandit"] = issues
+            except (OSError, ValueError, RuntimeError):
+                logger.warning("Bandit did not complete", exc_info=True)
+        if analyze_semgrep:
+            try:
+                results["semgrep"] = run_semgrep_on_path(target_path)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                logger.warning("Semgrep did not complete", exc_info=True)
+    return results
 
-    # Обычный одиночный файл (как сейчас dangerous_code2.py)
-    return file_path
 
-async def run_analysis(scan_id: str, target_url: Optional[str] = None):
+async def run_analysis(
+    scan_id: str, target_url: Optional[str] = None, *, classify_findings: bool = True,
+    analyze_bandit: bool = True, analyze_semgrep: bool = False,
+):
     """
     Полный цикл анализа:
-    1) SAST (Bandit)
+    1) SAST (Bandit и/или Semgrep)
     2) DAST (OWASP ZAP), если target_url указан
-    3) ML-обогащение (категории, risk_score, CVSS)
-    4) CVE-обогащение (remediation, CVSS из кэша)
+    3) Категоризация и расчёт внутреннего приоритета
+    4) Рекомендации из локального справочника CWE
     5) Обновление статуса скана и логирование в Wazuh.
     """
     db: Session = SessionLocal()
+    active_scan_ids.add(scan_id)
     try:
-        scan: Scan = db.query(Scan).filter(Scan.id == scan_id).first()
-        if not scan:
-            wazuh_logger.log_scan_error(scan_id, "Scan not found in DB")
+        # Ожидающие задания остаются pending, пока не освободится место для Bandit.
+        async with STATIC_ANALYSIS_LIMITER:
+            scan_rows = db.query(Scan).filter(Scan.id == scan_id)
+            now = datetime.utcnow()
+            claimed = scan_rows.filter(Scan.status == ScanStatus.PENDING).update(
+                {Scan.status: ScanStatus.RUNNING, Scan.started_at: now, Scan.heartbeat_at: now},
+                synchronize_session=False,
+            )
+            if not claimed:
+                db.rollback()
+                return
+            source_path = Path(scan_rows.one().file_path)
+            db.commit()
+            wazuh_logger.log_system_event(
+                event_type="analysis_started",
+                message=f"Analysis started for scan {scan_id}",
+                severity="info",
+            )
+            results = await run_in_threadpool(_scan_source, source_path, analyze_bandit, analyze_semgrep)
+            if (analyze_bandit or analyze_semgrep) and not results and not target_url:
+                raise RuntimeError("The selected static analysis tools did not complete")
+
+        if not db.query(Scan.id).filter_by(id=scan_id, status=ScanStatus.RUNNING).first():
             return
-
-        # Обновляем статус -> running
-        scan.status = "running"
         db.commit()
-
-        wazuh_logger.log_system_event(
-            event_type="analysis_started",
-            message=f"Analysis started for scan {scan_id}",
-            severity="info",
-        )
-
         total_vulns = 0
-
-        # 1. SAST (Bandit) — только код конкретного скана
-        target_path = _prepare_sast_target(scan)
-        issues = run_bandit_on_path(target_path)
-        total_vulns += save_bandit_results(scan_id, issues)
+        if "bandit" in results:
+            total_vulns += save_bandit_results(scan_id, results["bandit"])
+        if "semgrep" in results:
+            total_vulns += save_semgrep_results(scan_id, results["semgrep"])
+        partial_result = len(results) < int(analyze_bandit) + int(analyze_semgrep)
 
         # 2. DAST (опционально)
         # 2. DAST (опционально)
@@ -221,6 +247,7 @@ async def run_analysis(scan_id: str, target_url: Optional[str] = None):
                     saved = save_zap_alerts(scan_id, alerts)
                     total_vulns += saved
 
+                    partial_result = partial_result or dast_timeout
                     wazuh_logger.log_system_event(
                         event_type="dast_completed" if not dast_timeout else "dast_partial",
                         message=(
@@ -232,51 +259,69 @@ async def run_analysis(scan_id: str, target_url: Optional[str] = None):
                     )
 
             except (ConnectError, ReadTimeout) as e:
+                partial_result = True
                 wazuh_logger.log_system_event(
                     event_type="dast_zap_unreachable",
                     message=f"DAST error for scan {scan_id}: {e}",
                     severity="error",
                 )
             except Exception as e:
+                partial_result = True
                 wazuh_logger.log_system_event(
                     event_type="dast_error",
                     message=f"DAST error for scan {scan_id}: {e}",
                     severity="error",
                 )
 
-        # 3. ML-обогащение
-        updated_ml = enrich_vulnerabilities_with_ml(db, scan_id)
+        # 3. Приоритет и, при выборе пользователя, категория.
+        processed = enrich_vulnerabilities_with_ml(db, scan_id, classify_findings=classify_findings)
 
-        # 4. CVE-обогащение
+        # 4. Рекомендации по CWE.
         updated_cve = enrich_with_cve(db, scan_id)
 
-        # Обновляем статус -> completed
-        scan = db.query(Scan).filter(Scan.id == scan_id).first()
-        if scan:
-            scan.status = "completed"
-            db.commit()
+        final_status = ScanStatus.PARTIAL if partial_result else ScanStatus.COMPLETED
+        finished = db.query(Scan).filter_by(id=scan_id, status=ScanStatus.RUNNING).update(
+            {Scan.status: final_status, Scan.finished_at: datetime.utcnow()}, synchronize_session=False,
+        )
+        db.commit()
+        if not finished:
+            return
 
-        wazuh_logger.log_scan_completed(scan_id, total_vulns=total_vulns)
+        if not partial_result:
+            wazuh_logger.log_scan_completed(scan_id, total_vulns=total_vulns)
         wazuh_logger.log_system_event(
-            event_type="analysis_completed",
+            event_type="analysis_partial" if partial_result else "analysis_completed",
             message=(
-                f"Analysis completed for scan {scan_id}: "
+                f"Analysis finished for scan {scan_id}: "
                 f"total_vulns={total_vulns}, "
-                f"ml_updated={updated_ml}, cve_updated={updated_cve}"
+                f"findings_processed={processed}, classification_enabled={classify_findings}, cwe_guidance={updated_cve}"
             ),
             severity="info",
         )
 
+    except asyncio.CancelledError:
+        db.rollback()
+        db.query(Scan).filter(Scan.id == scan_id, Scan.status.in_(ACTIVE_STATES)).update(
+            {Scan.status: ScanStatus.INTERRUPTED, Scan.finished_at: datetime.utcnow()},
+            synchronize_session=False,
+        )
+        db.commit()
+        raise
     except Exception as e:
-        # В случае ошибки помечаем скан как failed
+        db.rollback()
         try:
-            scan = db.query(Scan).filter(Scan.id == scan_id).first()
-            if scan:
-                scan.status = "failed"
-                db.commit()
+            db.query(Scan).filter(Scan.id == scan_id, Scan.status.in_(ACTIVE_STATES)).update(
+                {Scan.status: ScanStatus.FAILED, Scan.finished_at: datetime.utcnow()},
+                synchronize_session=False,
+            )
+            db.commit()
         except Exception:
-            pass
-
+            db.rollback()
         wazuh_logger.log_scan_error(scan_id, str(e))
     finally:
+        active_scan_ids.discard(scan_id)
         db.close()
+        try:
+            await run_in_threadpool(purge_finished_uploads, scan_id)
+        except SQLAlchemyError:
+            logger.exception("Could not record upload cleanup for scan %s", scan_id)
