@@ -107,7 +107,8 @@
                         </fieldset>
                         <fieldset class="check-tile">
                             <legend>Веб-приложение</legend>
-                            <label class="check"><input type="checkbox" id="chkDast"> ZAP</label>
+                            <label class="check"><input type="checkbox" id="chkDast" disabled> Запуск ZAP</label>
+                            <p id="zapImportMode" class="tool-message">Отчёт ZAP можно добавить в завершённую карточку.</p>
                             <div class="field">
                                 <label for="targetUrl">Адрес запущенного приложения</label>
                                 <input type="url" id="targetUrl" placeholder="http://…" disabled>
@@ -170,7 +171,7 @@
     <section class="card" id="summaryCard" style="display:none;" aria-labelledby="findingsHeading">
         <div class="card-header split">
             <h2 id="findingsHeading">Результаты проверки</h2>
-            <button class="btn btn-primary" id="downloadReportBtn" disabled>Скачать сводный PDF</button>
+            <button class="btn btn-primary" id="downloadReportBtn" disabled>Скачать PDF с подсказками</button>
         </div>
         <div class="card-body findings-content">
             <div class="severity-summary" aria-label="Распределение по серьёзности">
@@ -188,7 +189,7 @@
                         <p id="reviewModel" class="muted"></p>
                         <label class="review-view"><input type="checkbox" id="reviewAll"> Показать все группы</label>
                     </div>
-                    <p class="muted">Подтверждённая категория применяется к этому правилу в твоих проверках.</p>
+                    <p class="muted">Подтверждённая тема применяется к этому правилу в твоих проверках. Новая или изменённая метка запускает переобучение модели.</p>
                     <p id="reviewMessage" class="tool-message" role="status" tabindex="-1"></p>
                     <datalist id="reviewCategories"></datalist>
                     <ul id="reviewGroups" class="finding-list" aria-label="Группы замечаний"></ul>

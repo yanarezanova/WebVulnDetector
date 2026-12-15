@@ -10,12 +10,9 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-from database import SessionLocal
-from models import SemgrepFindingDetail, Vulnerability
-from services.scanner_reports import register_report
-
 RULES_PATH = Path(__file__).resolve().parent / "semgrep_rules" / "python-web.yml"
 LOCAL_RULES_PATH = RULES_PATH.parent / "local" / "python-community.yml"
+PROJECT_RULES_PATH = RULES_PATH.parent / "project-context.yml"
 SEVERITY = {"ERROR": "High", "WARNING": "Medium", "INFO": "Low", "HIGH": "High",
             "MEDIUM": "Medium", "LOW": "Low", "CRITICAL": "Critical"}
 CWE_PATTERN = re.compile(r"\bCWE-(\d+)\b", re.IGNORECASE)
@@ -48,14 +45,19 @@ def semgrep_executable() -> str:
 
 def run_semgrep_on_path(target_path: Path) -> list[dict]:
     rules = semgrep_rules_path()
-    messages = _rule_messages(rules, rules.stat().st_mtime_ns)
+    rule_paths = tuple(dict.fromkeys((rules, PROJECT_RULES_PATH)))
+    messages = {}
+    configs = []
+    for path in rule_paths:
+        messages.update(_rule_messages(path, path.stat().st_mtime_ns))
+        configs.extend(("--config", str(path)))
     target = target_path.resolve()
     root = target if target.is_dir() else target.parent
     scan_target = "." if target.is_dir() else "./" + target.name
     with TemporaryDirectory(prefix="semgrep-", dir=root.parent if target.is_dir() else root) as directory:
         output = Path(directory) / "results.json"
         command = [
-            semgrep_executable(), "scan", "--config", str(rules),
+            semgrep_executable(), "scan", *configs,
             "--metrics=off", "--disable-version-check", "--no-git-ignore", "--no-rewrite-rule-ids",
             "--json", "--output", str(output), "--quiet", "--jobs", "1",
             "--timeout", "5", "--timeout-threshold", "2", "--max-memory", "512",
@@ -82,13 +84,19 @@ def run_semgrep_on_path(target_path: Path) -> list[dict]:
 
 
 def save_semgrep_results(scan_id: str, issues: list[dict]) -> int:
+    from database import SessionLocal
+    from models import SemgrepFindingDetail, Vulnerability
+    from services.scanner_reports import register_report
+
     with SessionLocal.begin() as db:
         report = register_report(db, scan_id, "semgrep", len(issues))
         for item in issues:
             extra = item["extra"]
             start, end = item["start"], item["end"]
             rule_id = item["check_id"]
-            cwes = normalize_cwes(extra.get("metadata", {}).get("cwe"))
+            metadata = extra.get("metadata", {})
+            cwes = normalize_cwes(metadata.get("cwe"))
+            observation = metadata.get("webvulndetector_observation") is True
             finding = Vulnerability(
                 scan_id=scan_id,
                 scanner_report_id=report.id,
@@ -96,7 +104,7 @@ def save_semgrep_results(scan_id: str, issues: list[dict]) -> int:
                 scanner_title=rule_id.rsplit(".", 1)[-1],
                 scanner_rule_id=rule_id,
                 cwe_id=cwes[0] if cwes else None,
-                severity=SEVERITY.get(extra.get("severity"), "Info"),
+                severity="Info" if observation else SEVERITY.get(extra.get("severity"), "Info"),
                 description=extra["message"],
                 affected_file=item["path"],
                 line_number=start["line"],

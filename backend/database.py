@@ -71,6 +71,9 @@ def init_db():
             "ADD COLUMN IF NOT EXISTS greenbone_status VARCHAR(32), "
             "ADD COLUMN IF NOT EXISTS greenbone_report_id VARCHAR(36)"
         ))
+        connection.execute(text(
+            "ALTER TABLE zap_finding_details ADD COLUMN IF NOT EXISTS solution TEXT"
+        ))
         migrate_scanner_reports(connection)
 
 

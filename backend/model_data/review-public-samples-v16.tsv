@@ -1,0 +1,9 @@
+project	rule	category	original	source
+Telekube	TLK-01-003	Защита от CSRF	Login CSRF due to state parameter not validated	https://cure53.de/pentest-report_telekube.pdf#page=1
+Telekube	TLK-01-004	Защита от CSRF	Missing CSRF protection on logout endpoint	https://cure53.de/pentest-report_telekube.pdf#page=1
+Telekube	TLK-01-006	Ограничение частоты запросов	Missing Login Rate Limiting allows for OTP brute-force	https://cure53.de/pentest-report_telekube.pdf#page=1
+Harbor	HAR-01-001	Защита от CSRF	Missing CSRF protection leads to privilege escalation	https://cure53.de/pentest-report_harbor.pdf#page=7
+TunnelBear	TB-09-008	Ограничение частоты запросов	Lack of rate limiting in PolarBear ClientEventsController	https://cure53.de/pentest-report_tunnelbear_2021.pdf#page=33
+nexus-docs	CRIT-03	Ограничение частоты запросов	No Rate Limiting on Authentication Endpoints	https://github.com/nexus-docs/nexus-docs/blob/main/SECURITY_AUDIT.md#crit-03-no-rate-limiting-on-authentication-endpoints
+Class List Builder	F-001	Проверка контрольных сумм и целостности	Missing Subresource Integrity on React and ReactDOM (source version)	https://github.com/armstrys/class-list-builder/blob/main/.security/audits/1.7.11.md
+Dragonfly2	TOB-DF2-15	Проверка контрольных сумм и целостности	Weak integrity checks for downloaded files	https://ostif.org/wp-content/uploads/2023/09/DragonFly2-Comprehensive-Report-2.pdf#page=49

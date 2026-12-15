@@ -1,0 +1,38 @@
+rules:
+- id: python.webvulndetector.context.file-mode-change
+  languages: [python]
+  severity: INFO
+  message: >-
+    Calls chmod, fchmod or lchmod to change file mode bits. Review the target and
+    requested access mask in context.
+  metadata:
+    webvulndetector_observation: true
+  pattern-either:
+  - pattern: $OBJECT.chmod(...)
+  - pattern: os.fchmod(...)
+  - pattern: $OBJECT.lchmod(...)
+- id: python.webvulndetector.context.permission-error-handler
+  languages: [python]
+  severity: INFO
+  message: >-
+    An exception handler catches PermissionError. Review whether it reports the
+    error, handles recovery or skips the operation.
+  metadata:
+    webvulndetector_observation: true
+  patterns:
+  - pattern-either:
+    - pattern: PermissionError
+    - pattern: builtins.PermissionError
+  - pattern-regex: '(?m)^[ \t]*except[ \t]+(?:\([^:\n]*\bPermissionError\b[^:\n]*\)|(?:builtins\.)?PermissionError)(?:[ \t]+as[ \t]+\w+)?[ \t]*:'
+- id: python.webvulndetector.context.path-boundary-operation
+  languages: [python]
+  severity: INFO
+  message: >-
+    Computes a relative path or compares filesystem paths with a directory root.
+    Review whether the result is used to enforce the boundary or to format a path.
+  metadata:
+    webvulndetector_observation: true
+  pattern-either:
+  - pattern: $PATH.relative_to(...)
+  - pattern: $PATH.is_relative_to(...)
+  - pattern: os.path.commonpath(...)

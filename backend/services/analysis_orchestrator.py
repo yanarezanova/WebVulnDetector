@@ -11,12 +11,12 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from database import SessionLocal
 from models import Scan, ScanStatus
-from security_sast import run_bandit_on_path, save_bandit_results
-from security_semgrep import run_semgrep_on_path, save_semgrep_results
+from security_sast import save_bandit_results
+from security_semgrep import save_semgrep_results
 from security_dast import save_zap_alerts
 from services.ml_classifier import enrich_vulnerabilities_with_ml
 from services.cve_service import enrich_with_cve
-from services.project_upload import bandit_target
+from services.static_scanner import scan_project
 from services.scan_heartbeat import ACTIVE_STATES, active_scan_ids
 from services.upload_retention import purge_finished_uploads
 from wazuh_logger import wazuh_logger
@@ -31,29 +31,6 @@ DAST_STATUS_POLL_INTERVAL = 5        # опрос статуса каждые 5 
 DAST_MAX_STATUS_CHECKS = 20          # максимум 20 опросов ascan/status
 STATIC_ANALYSIS_LIMITER = CapacityLimiter(2)
 logger = logging.getLogger(__name__)
-
-
-def _scan_source(path: Path, analyze_bandit: bool, analyze_semgrep: bool) -> dict[str, list[dict]]:
-    results = {}
-    with bandit_target(path) as target_path:
-        if analyze_bandit:
-            try:
-                issues = run_bandit_on_path(target_path)
-                for issue in issues:
-                    if issue.get("filename"):
-                        filename = Path(issue["filename"])
-                        issue["filename"] = (
-                            str(filename.relative_to(target_path)) if target_path.is_dir() else filename.name
-                        )
-                results["bandit"] = issues
-            except (OSError, ValueError, RuntimeError):
-                logger.warning("Bandit did not complete", exc_info=True)
-        if analyze_semgrep:
-            try:
-                results["semgrep"] = run_semgrep_on_path(target_path)
-            except (OSError, ValueError, KeyError, RuntimeError):
-                logger.warning("Semgrep did not complete", exc_info=True)
-    return results
 
 
 async def run_analysis(
@@ -89,7 +66,7 @@ async def run_analysis(
                 message=f"Analysis started for scan {scan_id}",
                 severity="info",
             )
-            results = await run_in_threadpool(_scan_source, source_path, analyze_bandit, analyze_semgrep)
+            results = await run_in_threadpool(scan_project, source_path, analyze_bandit, analyze_semgrep)
             if (analyze_bandit or analyze_semgrep) and not results and not target_url:
                 raise RuntimeError("The selected static analysis tools did not complete")
 

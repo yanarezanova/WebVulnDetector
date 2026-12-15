@@ -5,11 +5,60 @@ services:
     environment:
       POSTGRES_DB: webvuln
       POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD: "${WEBVULN_DB_PASSWORD:?Set WEBVULN_DB_PASSWORD in the project environment}"
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "postgres", "-U", "admin", "-d", "webvuln"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    entrypoint: ["/bin/sh", "/etc/webvuln/entrypoint.sh"]
+    command:
+      - -c
+      - ssl=on
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - ssl_cert_file=/etc/webvuln/postgres.pem
+      - -c
+      - ssl_key_file=/run/webvuln-db/postgres.key
+      - -c
+      - hba_file=/etc/webvuln/pg_hba.conf
+    tmpfs:
+      - /run/webvuln-db
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./db/tls/entrypoint.sh:/etc/webvuln/entrypoint.sh:ro
+      - ./db/tls/pg_hba.conf:/etc/webvuln/pg_hba.conf:ro
+      - ./nginx/tls/postgres.pem:/etc/webvuln/postgres.pem:ro
+      - ./nginx/tls/postgres.key:/etc/webvuln/postgres.key:ro
+
+  static-scanner:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: scanner
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 96
+    mem_limit: 768m
+    cpus: 1.0
+    environment:
+      WEBVULN_SCANNER_SOCKET: /run/wvd-static/scanner.sock
+      PYTHONDONTWRITEBYTECODE: "1"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=160m,mode=1777
+    volumes:
+      - scanner_ipc:/run/wvd-static
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/wvd-static/scanner.sock"]
+      interval: 3s
+      timeout: 2s
+      retries: 12
 
   backend:
     build:
@@ -19,18 +68,62 @@ services:
     expose:
       - "8000"
     environment:
-      DATABASE_URL: postgresql://admin:admin123@postgres:5432/webvuln
+      WEBVULN_DB_HOST: postgres
+      WEBVULN_DB_CA: /run/webvuln/db-ca.pem
+      WEBVULN_DB_PASSWORD: "${WEBVULN_DB_PASSWORD:?Set WEBVULN_DB_PASSWORD in the project environment}"
       ENVIRONMENT: production
+      PYTHONDONTWRITEBYTECODE: "1"
+      WEBVULN_REQUIRE_HTTPS: "1"
+      WEBVULN_REVIEW_BASELINE: "${WEBVULN_REVIEW_BASELINE:-0}"
+      WEBVULN_SCANNER_SOCKET: /run/wvd-static/scanner.sock
+    networks:
+      - frontend
+      - data
+      - analysis
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      static-scanner:
+        condition: service_healthy
     volumes:
-      - ./backend:/app
+      - ./backend:/app:ro
       - reports:/app/reports
       - uploads:/app/uploads
       - webvuln_logs:/app/logs
-    command: uvicorn main:app --host 0.0.0.0 --port 8000
+      - scanner_ipc:/run/wvd-static:ro
+      - ./nginx/tls/ca.pem:/run/webvuln/db-ca.pem:ro
+      - ./nginx/tls/backend.pem:/run/webvuln/backend.pem:ro
+      - ./nginx/tls/backend.key:/run/webvuln/backend.key:ro
+    command:
+      - uvicorn
+      - main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --no-proxy-headers
+      - --ssl-certfile
+      - /run/webvuln/backend.pem
+      - --ssl-keyfile
+      - /run/webvuln/backend.key
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --fail
+        - --silent
+        - --show-error
+        - --cacert
+        - /run/webvuln/db-ca.pem
+        - --resolve
+        - backend:8000:127.0.0.1
+        - https://backend:8000/health
+      interval: 3s
+      timeout: 2s
+      retries: 12
 
   zap:
+    profiles: ["research"]
     image: zaproxy/zap-stable
     container_name: webvuln_zap
     environment:
@@ -52,6 +145,8 @@ services:
       ]
     expose:
       - "8080"
+    networks:
+      - analysis
     depends_on:
       - backend
 
@@ -59,19 +154,29 @@ services:
     image: nginx:alpine
     container_name: webvuln_nginx
     ports:
-      - "80:80"
+      - "127.0.0.1:8443:443"
+    networks:
+      - frontend
     depends_on:
-      - backend
-      - zap
+      backend:
+        condition: service_healthy
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./frontend:/usr/share/nginx/html:ro
-      - webvuln_logs:/var/log/nginx
+      - ./nginx/tls/localhost.pem:/etc/webvuln/tls/localhost.pem:ro
+      - ./nginx/tls/localhost.key:/etc/webvuln/tls/localhost.key:ro
+      - ./nginx/tls/ca.pem:/etc/webvuln/tls/ca.pem:ro
 
- 
+networks:
+  frontend:
+  data:
+    internal: true
+  analysis:
+    internal: true
 
 volumes:
   postgres_data:
   reports:
   uploads:
   webvuln_logs:
+  scanner_ipc:
