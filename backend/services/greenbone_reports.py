@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 from fastapi import HTTPException
 
@@ -28,15 +29,21 @@ def read_greenbone(
 ) -> dict:
     if not username.strip() or not password or len(username) > 254 or len(password) > 1024:
         raise HTTPException(422, "Укажите логин и пароль Greenbone.")
-    configured = os.environ.get("GREENBONE_COMPOSE_DIR")
-    project = WORKER.resolve().parent.parent.parent
-    stand = Path(configured) if configured else project.parent.parent / "Стенд Greenbone"
-    docker = shutil.which("docker")
-    if not docker or not (stand / "compose.yaml").is_file():
-        raise HTTPException(503, "Локальное подключение Greenbone не настроено на сервере.")
-    command = [docker, "compose", "--project-directory", str(stand.resolve()), "run", "--rm",
-               "--no-deps", "--pull", "never", "-T", "--entrypoint", "python3", "gvm-tools",
-               "-c", WORKER.read_text(encoding="utf-8")]
+    socket_path = os.environ.get("GREENBONE_GMP_SOCKET")
+    if socket_path:
+        if not Path(socket_path).is_socket():
+            raise HTTPException(503, "Локальный сокет Greenbone недоступен.")
+        command = [sys.executable, str(WORKER)]
+    else:
+        configured = os.environ.get("GREENBONE_COMPOSE_DIR")
+        project = WORKER.resolve().parent.parent.parent
+        stand = Path(configured) if configured else project.parent.parent / "Стенд Greenbone"
+        docker = shutil.which("docker")
+        if not docker or not (stand / "compose.yaml").is_file():
+            raise HTTPException(503, "Локальное подключение Greenbone не настроено на сервере.")
+        command = [docker, "compose", "--project-directory", str(stand.resolve()), "run", "--rm",
+                   "--no-deps", "--pull", "never", "-T", "--entrypoint", "python3", "gvm-tools",
+                   "-c", WORKER.read_text(encoding="utf-8")]
     request = {
         "username": username, "password": password, "report_id": report_id,
         "list_tasks": list_tasks, "task_id": task_id, "fetch_result": fetch_result,

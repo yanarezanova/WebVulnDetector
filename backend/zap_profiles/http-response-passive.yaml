@@ -1,0 +1,31 @@
+env:
+  contexts:
+    - name: local-http-responses
+      urls:
+        - http://127.0.0.1:8765
+jobs:
+  - type: passiveScan-config
+    parameters:
+      scanOnlyInScope: true
+      disableAllRules: true
+      maxBodySizeInBytesToScan: 262144
+    rules:
+      - {id: 10010, name: Cookie HttpOnly, threshold: Medium}
+      - {id: 10011, name: Cookie Secure, threshold: Medium}
+      - {id: 10054, name: Cookie SameSite, threshold: Medium}
+      - {id: 10038, name: CSP header presence, threshold: Medium}
+      - {id: 10055, name: CSP directives, threshold: Medium}
+      - {id: 10098, name: CORS policy, threshold: Medium}
+      - {id: 10015, name: Cache-Control policy, threshold: Medium}
+  - type: import
+    parameters:
+      type: har
+      fileName: /zap/wrk/observed.har
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 2
+  - type: report
+    parameters:
+      template: traditional-json
+      reportDir: /zap/wrk/out
+      reportFile: zap-passive-http

@@ -87,12 +87,12 @@ ZAP_RULE_CATEGORIES = {
     "10017": "External script dependency",
     "10011": "Cookie protection",
     "10015": "Response cache policy",
-    "10054-1": "Cookie protection",
+    "10054": "Cookie protection",
     "10055": "Content Security Policy",
     "10020-1": "Protective HTTP headers",
     "10021": "Protective HTTP headers",
     "10035-1": "Protective HTTP headers",
-    "10038-1": "Protective HTTP headers",
+    "10038": "Content Security Policy",
     "10023": "Technical information disclosure",
     "10036-2": "Technical information disclosure",
     "10037": "Technical information disclosure",
@@ -197,6 +197,8 @@ def summarize_finding(v: Vulnerability, *, classify_findings: bool = True) -> No
     if not classify_findings:
         if not v.classification_method:
             v.classification_method = "disabled"
+    elif v.source == "Semgrep" and (v.scanner_rule_id or "").startswith("python.webvulndetector.context."):
+        v.classification_method = "review_required"
     elif v.scanner_title or v.scanner_rule_id:
         rule_method, rules = SCANNER_RULES.get(v.source, (None, {}))
         rule_id = v.scanner_rule_id

@@ -1,0 +1,23 @@
+flowchart LR
+    browser["Браузер пользователя"]
+    subgraph compose["WebVulnDetector · защищённый Compose"]
+        edge["nginx · порт 8443 на 127.0.0.1<br/>TLS, защитные заголовки<br/>Лимит запросов на вход"]
+        api["FastAPI<br/>Проверка владельца и источника запроса<br/>Серверные сессии"]
+        db[("PostgreSQL<br/>Солёные хеши паролей и хеши токенов<br/>Карточки, замечания, разметка")]
+        files["Временная копия загрузки<br/>Удаление после обработки"]
+        subgraph offline["Контейнер без сети · UID 10001"]
+            static["Bandit и Semgrep<br/>Разбор файлов во временной памяти<br/>Корневая ФС только для чтения"]
+        end
+        browser -->|"TLS 1.2/1.3, Secure-cookie"| edge
+        edge -->|"HTTPS с проверкой имени backend"| api
+        api -->|"TLS с проверкой имени postgres и SCRAM"| db
+        api -->|"Временное хранение"| files
+        api -->|"Исходник через Unix-сокет"| static
+        static -->|"Результаты через тот же сокет"| api
+    end
+    saved["Готовые отчёты ZAP и OpenVAS"] -->|"JSON и XML через браузер"| browser
+    db -->|"Логический экспорт без активных сессий"| backup["CMS · AES-256-GCM<br/>Ключ шифрования обёрнут RSA-OAEP"]
+    recovery["Отдельный закрытый ключ восстановления"] --> restore["Изолированное восстановление<br/>Только после проверки целостности"]
+    backup --> restore
+    restore --> rehearsal[("Новая PostgreSQL<br/>Сверка записей и контрольных сумм")]
+    disk["Хост локального предпросмотра<br/>FileVault включён"] -.-> files

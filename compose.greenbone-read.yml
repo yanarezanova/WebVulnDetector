@@ -1,0 +1,11 @@
+services:
+  backend:
+    environment:
+      GREENBONE_GMP_SOCKET: /run/wvd-greenbone/gvmd.sock
+    volumes:
+      - greenbone_gmp:/run/wvd-greenbone:ro
+
+volumes:
+  greenbone_gmp:
+    external: true
+    name: ${WEBVULN_GREENBONE_SOCKET_VOLUME:-greenbone-community-edition_gvmd_socket_vol}

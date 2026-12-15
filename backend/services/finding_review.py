@@ -1,9 +1,15 @@
 """Owner-scoped finding groups, confirmed labels and a lightweight local text model."""
 
 from collections import Counter, defaultdict
+from functools import lru_cache
+import gzip
 from hashlib import sha256
 import json
 from math import log
+import os
+from pathlib import Path
+import re
+from types import SimpleNamespace
 
 from models import FindingLabel, FindingReviewModel, Scan, ScanStatus, Vulnerability
 from services.topic_features import mean_vector, tfidf_vector, tokenize, unit_vector
@@ -15,6 +21,31 @@ FEATURES = "character_ngrams"
 MIN_GROUPS_PER_TOPIC = 2
 MIN_SCORE = 0.55
 MIN_MARGIN = 0.12
+FILE_PERMISSIONS = "Права доступа к файлам"
+EXCEPTION_HANDLING = "Проверки и обработка исключений"
+FILE_PATHS = "Обработка путей к файлам"
+COOKIE_SETTINGS = "Безопасность cookie и сессий"
+MODE_CHANGE = re.compile(r"\b(?:chmod|fchmod|lchmod)\b", re.IGNORECASE)
+PERMISSION_HANDLER = re.compile(
+    r"\b(?:except|catch(?:es|ing)?|handl(?:e[sd]?|ing))\b[^.!?\n]{0,80}\bPermissionError\b"
+    r"|\bPermissionError\b[^.!?\n]{0,55}\b(?:handler|caught|handled)\b",
+    re.IGNORECASE,
+)
+MODE_MENTION = re.compile(
+    r"\b(?:comment|docstring|documentation)\b[^.!?\n]{0,40}\b(?:mentions?|describes?|references?)\b"
+    r"[^.!?\n]{0,32}\b(?:chmod|fchmod|lchmod)\b"
+    r"|\b(?:does not|doesn't|never|without)\s+(?:(?:call|run|use|invoke|issuing|calling|running|using)"
+    r"\s+)?(?:\w+\.)?(?:chmod|fchmod|lchmod)\b",
+    re.IGNORECASE,
+)
+MODE_ACTION = re.compile(
+    r"\b(?:chmod|fchmod|lchmod)\s*\("
+    r"|\b(?:calls?|uses?|applies|applied|issues?|invokes?|runs?|using|via|through|delegates?)\s+"
+    r"(?:(?:to|a|an|the)\s+)?(?:\w+\.)?(?:chmod|fchmod|lchmod)\b",
+    re.IGNORECASE,
+)
+MAX_CONTEXT_SCORE_GAP = 0.05
+PATH_BOUNDARY = re.compile(r"\b(?:relative_to|is_relative_to|commonpath|safe_join)\b", re.IGNORECASE)
 
 
 def finding_title(finding):
@@ -76,6 +107,12 @@ def groups_for_scan(db, scan_id):
     return groups
 
 
+def group_suggestion(model, group, labels):
+    if group["key"] in labels:
+        return None
+    return suggest(model, group["training_text"])
+
+
 def review_notifications(db, user_id):
     labels = label_map(db, user_id)
     rows = (db.query(Scan.id, Scan.project_name, Vulnerability)
@@ -123,10 +160,79 @@ def train(db, user_id):
     return model
 
 
+@lru_cache(maxsize=1)
+def released_model():
+    path = Path(__file__).resolve().parents[1] / "model_data" / "finding-review-v13.json.gz"
+    with gzip.open(path, "rt", encoding="utf-8") as release:
+        data = json.load(release)
+    return SimpleNamespace(version=data["version"], snapshot=data["snapshot"])
+
+
+def suggestion_model(db, user_id, model=None):
+    if model is None:
+        model = db.get(FindingReviewModel, user_id)
+    if os.getenv("WEBVULN_REVIEW_BASELINE") == "1" and (
+        model is None or len(model.snapshot["centroids"]) < 2
+    ):
+        return released_model()
+    return model
+
+
 def model_info(model, label_count):
     centroids = model.snapshot["centroids"] if model else {}
     return {"version": model.version if model else None, "label_count": label_count,
             "topic_count": len(centroids), "ready": len(centroids) >= 2}
+
+
+def file_permission_context(text, ignore_mentions=False):
+    mode_text = MODE_MENTION.sub("", text) if ignore_mentions else text
+    changes_mode = bool(MODE_CHANGE.search(mode_text))
+    handles_error = bool(PERMISSION_HANDLER.search(text))
+    if changes_mode == handles_error:
+        return None
+    return FILE_PERMISSIONS if changes_mode else EXCEPTION_HANDLING
+
+
+def contextual_permission_suggestion(text, context, ranking, thresholds):
+    """Resolve close scores when the text names an action or an exception handler."""
+    if context not in thresholds:
+        return None
+    if context == FILE_PERMISSIONS and not MODE_ACTION.search(MODE_MENTION.sub("", text)):
+        return None
+    scores = {topic: score for score, topic in ranking}
+    opposite = EXCEPTION_HANDLING if context == FILE_PERMISSIONS else FILE_PERMISSIONS
+    if context not in scores or opposite not in scores:
+        return None
+    score = scores[context]
+    if (
+        score >= thresholds[context]
+        and score - scores[opposite] >= MIN_MARGIN
+        and ranking[0][0] - score <= MAX_CONTEXT_SCORE_GAP
+    ):
+        return {"category": context, "similarity": round(score, 2)}
+    return None
+
+
+def contextual_path_suggestion(text, ranking, thresholds):
+    """Use a lower path threshold only for an explicit path-boundary operation."""
+    if FILE_PATHS not in thresholds or not PATH_BOUNDARY.search(text):
+        return None
+    if MODE_CHANGE.search(MODE_MENTION.sub("", text)) or PERMISSION_HANDLER.search(text):
+        return None
+    scores = {topic: score for score, topic in ranking}
+    if FILE_PATHS not in scores:
+        return None
+    score = scores[FILE_PATHS]
+    alternatives = max(scores.get(topic, 0) for topic in (
+        FILE_PERMISSIONS, EXCEPTION_HANDLING, COOKIE_SETTINGS,
+    ))
+    if (
+        score >= thresholds[FILE_PATHS]
+        and score - alternatives >= MIN_MARGIN
+        and ranking[0][0] - score <= MAX_CONTEXT_SCORE_GAP
+    ):
+        return {"category": FILE_PATHS, "similarity": round(score, 2)}
+    return None
 
 
 def suggest(model, text):
@@ -139,6 +245,24 @@ def suggest(model, text):
         reverse=True,
     )
     (score, topic), (second, _) = ranking[:2]
+    thresholds = model.snapshot.get("topic_min_scores", {})
+    minimum_score = thresholds.get(topic, MIN_SCORE)
+    resolve_context = model.snapshot.get("file_permission_disambiguation", False)
+    if resolve_context:
+        context = file_permission_context(text, ignore_mentions=True)
+        if decision := contextual_permission_suggestion(text, context, ranking, thresholds):
+            return decision
+    if model.snapshot.get("file_permission_context") and topic in (FILE_PERMISSIONS, EXCEPTION_HANDLING):
+        context = file_permission_context(text, ignore_mentions=resolve_context)
+        if context and context != topic:
+            return None
+        if context != topic:
+            minimum_score = MIN_SCORE
+    if model.snapshot.get("path_boundary_context"):
+        if decision := contextual_path_suggestion(text, ranking, thresholds):
+            return decision
+        if topic == FILE_PATHS:
+            minimum_score = MIN_SCORE
     return {"category": topic, "similarity": round(score, 2)} if (
-        score >= MIN_SCORE and score - second >= MIN_MARGIN
+        score >= minimum_score and score - second >= MIN_MARGIN
     ) else None

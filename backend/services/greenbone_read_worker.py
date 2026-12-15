@@ -1,6 +1,7 @@
-"""Read reports over the local GMP socket. Executed inside the Greenbone tools container."""
+"""Read tasks and completed reports over the local GMP socket."""
 
 import json
+import os
 import socket
 import sys
 import xml.etree.ElementTree as ET
@@ -8,7 +9,7 @@ from xml.parsers import expat
 
 
 MAX_REPLY = 5 * 1024 * 1024
-GMP_SOCKET = "/run/gvmd/gvmd.sock"
+GMP_SOCKET = os.environ.get("GREENBONE_GMP_SOCKET", "/run/gvmd/gvmd.sock")
 
 
 class ReadError(Exception):

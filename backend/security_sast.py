@@ -5,11 +5,6 @@ import tempfile
 from pathlib import Path
 from typing import List, Dict, Any
 
-from models import BanditFindingDetail, Vulnerability
-from database import SessionLocal
-from services.scanner_reports import register_report
-
-
 # backend/security_sast.py
 def run_bandit_on_path(target_path: Path) -> List[Dict[str, Any]]:
     """Запускает Bandit по папке или одному файлу и возвращает список найденных проблем."""
@@ -20,10 +15,12 @@ def run_bandit_on_path(target_path: Path) -> List[Dict[str, Any]]:
             cmd.append("-r")
         cmd.append(str(target_path))
 
-        result = subprocess.run(cmd, check=False)
+        result = subprocess.run(cmd, check=False, timeout=45)
         # Bandit returns 1 for findings, including a successful scan.
         if result.returncode not in (0, 1):
             raise RuntimeError(f"Bandit exited with status {result.returncode}")
+        if report_path.stat().st_size > 16 * 1024 * 1024:
+            raise RuntimeError("Bandit output exceeded the report limit")
         data = json.loads(report_path.read_text(encoding="utf-8"))
         if data.get("errors"):
             raise RuntimeError("Bandit could not analyze one or more inputs")
@@ -32,6 +29,10 @@ def run_bandit_on_path(target_path: Path) -> List[Dict[str, Any]]:
 
 def save_bandit_results(scan_id: str, issues: List[Dict[str, Any]]) -> int:
     """Сохраняет результаты Bandit в таблицу vulnerabilities."""
+    from database import SessionLocal
+    from models import BanditFindingDetail, Vulnerability
+    from services.scanner_reports import register_report
+
     db = SessionLocal()
     created = 0
     try:

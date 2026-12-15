@@ -22,7 +22,10 @@ from sqlalchemy.orm import selectinload
 
 from database import SessionLocal
 from models import Scan, ScanStatus, Vulnerability
-from services.finding_review import effective_category, label_map
+from services.finding_review import (
+    effective_category, group_suggestion, groups_for_scan, label_map, model_info, suggestion_model,
+)
+from services.finding_localization import finding_text
 from services.openvas_report_import import OPENVAS_REPORT_ORIGIN
 from services.topic_suggestion import compare_bandit_topics
 
@@ -52,15 +55,44 @@ def _build_summary(vulns: List[Vulnerability]) -> Dict[str, int]:
 
 
 @lru_cache(maxsize=1)
-def _report_font() -> str:
-    for path in (
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+def _report_fonts() -> tuple[str, str]:
+    for directory, regular, bold in (
+        (Path("/usr/share/fonts/truetype/dejavu"), "DejaVuSans.ttf", "DejaVuSans-Bold.ttf"),
+        (Path("/System/Library/Fonts/Supplemental"), "Arial.ttf", "Arial Bold.ttf"),
     ):
-        if path.is_file():
-            pdfmetrics.registerFont(TTFont("ReportText", str(path)))
-            return "ReportText"
-    return "Helvetica"
+        if (directory / regular).is_file() and (directory / bold).is_file():
+            pdfmetrics.registerFont(TTFont("ReportText", str(directory / regular)))
+            pdfmetrics.registerFont(TTFont("ReportTextBold", str(directory / bold)))
+            pdfmetrics.registerFontFamily("ReportText", normal="ReportText", bold="ReportTextBold")
+            return "ReportText", "ReportTextBold"
+    raise RuntimeError("Для экспорта PDF нужен шрифт DejaVu Sans или Arial.")
+
+
+def _append_review_suggestions(story, styles, groups, labels, model):
+    story.append(Paragraph("Подсказки модели по группам замечаний", styles["Heading2"]))
+    if not model_info(model, len(labels))["ready"]:
+        story.append(Paragraph("Для этой учётной записи пока нет обученной модели.", styles["Normal"]))
+        return
+
+    sources = {"SAST": "Bandit", "Semgrep": "Semgrep", "DAST": "ZAP", "Infrastructure": "OpenVAS"}
+    suggested = 0
+    pending_without_suggestion = 0
+    for group in groups:
+        result = group_suggestion(model, group, labels)
+        if result is None:
+            pending_without_suggestion += group["pending"] and group["key"] not in labels
+            continue
+        description = " · ".join(filter(None, (sources.get(group["source"]), group["title"], group["rule"])))
+        story.append(Paragraph(escape(
+            f"{description} — {result['category']} (сходство {result['similarity']:.2f})"
+        ), styles["Normal"]))
+        suggested += 1
+    story.append(Paragraph(
+        f"Подсказок модели v{model.version} — {suggested}. "
+        f"Групп без категории и без подсказки — {pending_without_suggestion}. "
+        "Подтверждённые вручную темы указаны в таблице замечаний.",
+        styles["Normal"],
+    ))
 
 
 def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> bytes:
@@ -109,7 +141,12 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
             bottomMargin=40,
         )
         styles = getSampleStyleSheet()
-        styles["Normal"].fontName = _report_font()
+        regular_font, bold_font = _report_fonts()
+        styles["Normal"].fontName = regular_font
+        for style in ("Title", "Heading2", "Heading3"):
+            styles[style].fontName = bold_font
+
+        styles["Heading3"].keepWithNext = True
 
         # Компактный стиль текста для ячеек таблицы
         table_style_text = ParagraphStyle(
@@ -151,6 +188,7 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
         story.append(Spacer(1, 18))
 
         # 3. Таблица уязвимостей
+        original_texts = {}
         if vulns:
             story.append(Paragraph("Findings", styles["Heading2"]))
             story.append(Spacer(1, 6))
@@ -209,7 +247,26 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
                         location_text += "<br/>" + escape(v.zap_detail.http_method)
                     if v.zap_detail.parameter:
                         location_text += "<br/>Параметр — " + escape(v.zap_detail.parameter)
-                desc_text = (v.description or "").replace("\n", " ")[:300]
+                localized = finding_text(v)
+                source_description = v.description or ""
+                source_recommendation = localized["recommendation_original"] or ""
+                preferred_description = localized["description_ru"] or source_description
+                preferred_recommendation = localized["recommendation_ru"] or source_recommendation
+                needs_appendix = (
+                    preferred_description != source_description or preferred_recommendation != source_recommendation
+                    or len(preferred_description) > 360 or len(preferred_recommendation) > 390
+                )
+                desc_text = escape(preferred_description[:360] + ("…" if len(preferred_description) > 360 else ""))
+                if preferred_recommendation:
+                    desc_text += "<br/><b>Рекомендация</b><br/>" + escape(
+                        preferred_recommendation[:390] + ("…" if len(preferred_recommendation) > 390 else "")
+                    )
+                if needs_appendix:
+                    original_texts.setdefault(
+                        (scanner_text, source_description, source_recommendation,
+                         preferred_description, preferred_recommendation), []
+                    ).append(idx)
+                    desc_text += "<br/>См. оригинал в приложении."
                 scanner_label = escape(scanner_text)
                 source_label = "ZAP file" if v.imported_from == "zap_report" else v.source or ""
                 severity_text = v.severity or ""
@@ -229,7 +286,7 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
                     Paragraph(escape(source_label), table_style_text),
                     f"{v.risk_score:.1f}" if v.risk_score is not None else "",
                     v.cwe_id or "",
-                    Paragraph(escape(desc_text), table_style_text),
+                    Paragraph(desc_text, table_style_text),
                 ]
                 table_data.append(row)
 
@@ -254,7 +311,8 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
                         ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
                         ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
                         ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-                        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                        ("FONTNAME", (0, 0), (-1, -1), regular_font),
+                        ("FONTNAME", (0, 0), (-1, 0), bold_font),
                         ("FONTSIZE", (0, 0), (-1, 0), 8),
                         ("FONTSIZE", (0, 1), (-1, -1), 7),
                         ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
@@ -269,6 +327,10 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
         else:
             story.append(Paragraph("No findings were recorded for this report.", styles["Normal"]))
             story.append(Spacer(1, 18))
+
+        model = suggestion_model(db, scan.owner_user_id) if scan.owner_user_id else None
+        _append_review_suggestions(story, styles, groups_for_scan(db, scan.id).values(), labels, model)
+        story.append(Spacer(1, 18))
 
         if topic_finding is not None:
             story.append(Paragraph("Experimental topic suggestions", styles["Heading2"]))
@@ -288,6 +350,23 @@ def build_scan_report(scan_id: str, topic_finding_id: str | None = None) -> byte
                     message = f"{name}: {status} | {topic} | Cosine similarity {score:.4f} | Threshold {threshold:.4f}"
                 story.append(Paragraph(escape(message), styles["Normal"]))
             story.append(Spacer(1, 18))
+
+        if original_texts:
+            story.append(Paragraph("Оригинальные тексты замечаний", styles["Heading2"]))
+            for texts, numbers in original_texts.items():
+                scanner, description, recommendation, description_ru, recommendation_ru = texts
+                indexes = ", ".join(map(str, numbers))
+                story.append(Paragraph(escape(f"№ {indexes} · {scanner}"), styles["Heading3"]))
+                for label, original, localized in (
+                    ("Описание", description, description_ru),
+                    ("Рекомендация", recommendation, recommendation_ru),
+                ):
+                    if not original:
+                        continue
+                    if localized != original:
+                        story.append(Paragraph(f"<b>{label} по-русски</b><br/>{escape(localized)}", styles["Normal"]))
+                    story.append(Paragraph(f"<b>{label} · оригинал</b><br/>{escape(original)}", styles["Normal"]))
+                story.append(Spacer(1, 8))
 
         # 4. Recommendations (очень простой блок на основе summary)
         story.append(Paragraph("Recommendations", styles["Heading2"]))

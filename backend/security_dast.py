@@ -17,6 +17,7 @@ def zap_finding(scan_id: str, alert: dict) -> Vulnerability:
         scanner_rule_id=str(rule_id) if rule_id is not None else None,
         severity=(alert.get("risk") or "Info").title(),
         description=alert.get("description"),
+        remediation=_label(alert.get("solution"), 4000),
         affected_file=alert.get("url"),
         line_number=None,
         source="DAST",
@@ -26,6 +27,7 @@ def zap_finding(scan_id: str, alert: dict) -> Vulnerability:
     finding.zap_detail = ZapFindingDetail(
         resource_url=finding.affected_file, alert_ref=finding.scanner_rule_id,
         http_method=_label(alert.get("method"), 20), parameter=_label(alert.get("param"), 180),
+        solution=finding.remediation,
     )
     return finding
 

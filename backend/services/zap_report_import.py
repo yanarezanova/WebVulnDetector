@@ -36,6 +36,14 @@ def _text(value, limit: int) -> str:
     return value[:limit].replace("\x00", "").encode("utf-8", "replace").decode("utf-8").strip()
 
 
+
+def _report_text(value, input_limit, output_limit):
+    parser = DescriptionText()
+    parser.feed(_text(value, input_limit))
+    parser.close()
+    return _text(" ".join(" ".join(parser.parts).split()), output_limit)
+
+
 def _resource_label(value) -> str | None:
     """Keep scheme, host and path as a label, dropping credentials, query and fragment."""
     try:
@@ -83,17 +91,15 @@ def parse_zap_report(raw: bytes) -> list[dict]:
             cwe = str(alert.get("cweid") or "")[:12]
             if not cwe.isascii() or not cwe.isdecimal():
                 cwe = ""
-            parser = DescriptionText()
-            parser.feed(_text(alert.get("desc"), 5000))
-            parser.close()
-            description = _text(" ".join(" ".join(parser.parts).split()), 2000)
+            description = _report_text(alert.get("desc"), 5000, 2000)
+            solution = _report_text(alert.get("solution"), 10000, 4000)
             instances = _records(alert.get("instances", []), "instances") or [{}]
             if len(findings) + len(instances) > MAX_LOCATIONS:
                 raise InvalidZapReport("Можно импортировать не более 2 000 мест обнаружения.")
             for instance in instances:
                 findings.append({
                     "alert": title, "alertRef": _text(rule, 50) or None,
-                    "description": description, "risk": level, "cweid": cwe,
+                    "description": description, "solution": solution, "risk": level, "cweid": cwe,
                     "url": _resource_label(instance.get("uri")) or site_label,
                     "method": _text(instance.get("method"), 20),
                     "param": _text(instance.get("param"), 180),
@@ -112,24 +118,34 @@ def _key(finding: Vulnerability) -> tuple:
 
 
 def add_zap_report(db: Session, scan_id: str, alerts: list[dict], raw: bytes) -> dict[str, int]:
-    """Append distinct rule locations in the caller's transaction."""
+    """Append distinct rule locations and complete saved scanner recommendations."""
     previous_findings = (
         db.query(Vulnerability)
         .options(selectinload(Vulnerability.zap_detail))
         .filter_by(scan_id=scan_id, imported_from=ZAP_REPORT_ORIGIN)
     )
-    existing = {_key(finding) for finding in previous_findings}
+    existing = {_key(finding): finding for finding in previous_findings}
     report = register_report(db, scan_id, "zap", len(alerts), raw=raw)
     added = 0
+    recommendations_updated = 0
     for alert in alerts:
         finding = zap_finding(scan_id, alert)
         key = _key(finding)
-        if key in existing:
+        previous = existing.get(key)
+        if previous is not None:
+            if finding.remediation and previous.zap_detail and not previous.zap_detail.solution:
+                previous.zap_detail.solution = finding.remediation
+                if not previous.remediation:
+                    previous.remediation = finding.remediation
+                recommendations_updated += 1
             continue
         finding.imported_from = ZAP_REPORT_ORIGIN
         finding.scanner_report_id = report.id
         summarize_finding(finding)
         db.add(finding)
-        existing.add(key)
+        existing[key] = finding
         added += 1
-    return {"added": added, "duplicates": len(alerts) - added}
+    return {
+        "added": added, "duplicates": len(alerts) - added,
+        "recommendations_updated": recommendations_updated,
+    }

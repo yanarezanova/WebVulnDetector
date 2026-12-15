@@ -5,6 +5,7 @@ from hashlib import sha256
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
+from config import REQUIRE_HTTPS
 from models import Scan, ScanStatus
 from services.user_access import TOKEN_PATTERN
 
@@ -14,7 +15,7 @@ SESSION_COOKIE = "webvuln_session"
 def require_same_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     expected = f"{request.url.scheme}://{request.url.netloc}"
-    if origin and origin != expected:
+    if origin != expected and (origin or REQUIRE_HTTPS):
         raise HTTPException(status_code=403, detail="Запрос с другого адреса запрещён.")
 
 
